@@ -982,6 +982,9 @@ class KlimaatManager:
         if ev is None:
             return
         lk = room.locked
+        if lk and lk.get("mode") == "auto":
+            # locked before v0.4 on the airco's own auto mode: re-apply now as heat/cool
+            room.locked = lk = None
         # --- manual change on the airco itself (remote / app) -> pause
         if active and room.airco and room.last_cmd and r["available"]:
             lc = room.last_cmd

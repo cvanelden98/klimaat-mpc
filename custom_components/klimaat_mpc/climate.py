@@ -146,13 +146,13 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
         return self.room.target_now()
 
     @property
-    def target_temperature_low(self) -> float | None:
+    def native_target_temperature_low(self) -> float | None:
         if not self._active or not self.room.airco:
             return None
         return self.room.target_now()
 
     @property
-    def target_temperature_high(self) -> float | None:
+    def native_target_temperature_high(self) -> float | None:
         if not self._active or not self.room.airco:
             return None
         hi = self.room.high_now()

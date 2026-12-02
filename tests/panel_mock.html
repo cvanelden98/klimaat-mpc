@@ -1,0 +1,43 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Klimaat panel mock</title>
+<style>
+:root { --primary-background-color:#fafafa; --card-background-color:#fff; --primary-text-color:#212121; --secondary-text-color:#727272; --divider-color:#e0e0e0; --primary-color:#03a9f4; --secondary-background-color:#f2f2f2; }
+@media (prefers-color-scheme: dark) { :root { --primary-background-color:#111; --card-background-color:#1c1c1c; --primary-text-color:#e1e1e1; --secondary-text-color:#9b9b9b; --divider-color:#333; --secondary-background-color:#262626; } }
+html,body { margin:0; height:100%; background: var(--primary-background-color); }
+klimaat-mpc-panel { height:100vh; }
+</style></head><body>
+<klimaat-mpc-panel></klimaat-mpc-panel>
+<script type="module">
+import "/custom_components/klimaat_mpc/frontend/klimaat-mpc-panel.js";
+const now = Math.floor(Date.now()/1000);
+const base = { day_temp:21, night_temp:18, cool_max:26, comfort_tol:0.3, weekday_start:"07:00", weekday_end:"22:30", weekend_start:"08:00", weekend_end:"23:00", room_mode:"auto", setback_mode:"auto", cv_strategy:"assist", cv_primary_below:-10, cv_assist_delay:30, cv_off_temp:15, preheat_max:180, coast_max:60, max_changes:8, emergency_hyst:1.5, emergency_interval:120, hidden:false, control:true };
+const room = (id, name, floor, lvl, ctrl, extra={}) => ({ area_id:id, name, floor:{id:"f"+lvl, name:floor, level:lvl}, controllable:ctrl, hidden:false, settings:{...base}, conf:{}, auto:{temperature_sensor:"sensor.t_"+id},
+  T: 20.4 + Math.random(), H: 48 + Math.random()*10,
+  airco: ctrl ? {entity:"climate.ac_"+id, mode:"heat_cool", sp:19.5, action:"heating", power:0.6, available:true} : null,
+  cv: null, target: ctrl ? 21 : null, locked: ctrl ? {key:"occ:1", kind:"occupied", teff:21, mode:"auto", sp:19.5, target:21} : null, override:null, manual_until:null,
+  now: ctrl ? {reason:"comfort", regime:"heat"} : null, next: ctrl ? {ts: now+3600*5, teff:19, mode:"auto", sp:16.5, reason:"nacht/afwezig"} : null,
+  pred_1h: 20.9, accuracy:{"1h":0.18,"3h":0.31,"6h":0.45}, samples: 812, offset_samples: 140, window:false, planning_ok: ctrl, plan_reason: ctrl?null:"", ...extra });
+const data = { version:"0.1.0", ts:now, status:"observeren · 2 kamer(s)", settings:{active_control:false, vacation:false, vacation_temp:15, vacation_cool_max:30, override_minutes:60, fixed_price:0.25, feed_in_price:0.05, gas_price:1.4, cv_efficiency:0.95, switch_penalty:0.1, comfort_weight:2, base_load_kw:0.4, solar_boost:true, max_boost:1},
+  home:true, outdoor:4.2, cloud:60, ghi:120, pv_now:0.85, grid_now:-0.2, price_now:0.231, price_live:true, pv_forecast_24h:6.4,
+  has:{pv:true, price:true, weather:true, grid:true, forecast:48, price_forecast:36},
+  rooms:[ room("woon","Woonkamer","Begane grond",0,true,{cv:{entity:"climate.cv", on:false, commanded:false}, override:{target:22, until:now+2400}}),
+          room("keuken","Keuken","Begane grond",0,false),
+          room("slaap","Slaapkamer","Eerste verdieping",1,true),
+          room("zolder","Zolder","Tweede verdieping",2,false,{hidden:true}) ] };
+// detail
+const hist = []; for (let t = now - 48*3600; t <= now; t += 300) { const h = new Date(t*1000).getHours(); const day = h>=7 && h<22.5;
+  hist.push([t, 20 + (day?1:-1)*0.8 + Math.sin(t/7000)*0.2, 50+Math.sin(t/20000)*6, 4+3*Math.sin((t/86400-0.375)*2*Math.PI), day?19.5:16.5, day?21:18, day?21:19, day?1:0, 0, Math.max(0, 2.5*Math.sin((h-8)/8*Math.PI)), 0.22+(h>=17&&h<21?0.1:0), day?0.5:0.1]); }
+const tt = [], T=[], bl=[], te=[], lo=[], hi=[], to=[], pv=[], pr=[], el=[], cv=[];
+for (let k=0;k<120;k++){ const t=now+k*900; const h=new Date(t*1000).getHours()+new Date(t*1000).getMinutes()/60; const day=h>=7&&h<22.5;
+  tt.push(t); T.push(20.6 + (day?0.5:-0.8)+Math.sin(k/9)*0.15); bl.push(20.8 - k*0.01); te.push(day?21:19); lo.push(day?20.7:17.5); hi.push(day?21.8:26.5);
+  to.push(4+3*Math.sin((t/86400-0.375)*2*Math.PI)); pv.push(Math.max(0, 3*Math.sin((h-8)/8*Math.PI))); pr.push(0.22+(h>=17&&h<21?0.1:0)); el.push(day?0.55:0.15); cv.push(0); }
+const detail = { area_id:"woon", history:hist, plan:{ t:tt, T, baseline:bl, teff:te, lo, hi, tout:to, pv, price:pr, elec:el, cv,
+  events:[{ts:now, teff:21, mode:"auto", sp:19.6, reason:"comfort", cv:1},{ts:now+5*3600, teff:19, mode:"auto", sp:16.4, reason:"nacht/afwezig", cv:1},{ts:now+12*3600, teff:21, mode:"auto", sp:19.7, reason:"voorverwarmen", cv:1}],
+  cost:{total:3.5, energy:3.3, gas:0, comfort:0, switch:0.2, changes:2, kwh:16.9, self_kwh:1.3, gas_m3:0}, naive:{total:25, energy:3.35, comfort:22.2, kwh:16.4} },
+  findings:[{title:"Warmteverlies", text:"Bij 10 °C verschil met buiten koelt de kamer ±0.57 °C/uur af (tijdconstante ±18 uur)."},{title:"Airco-offset (verwarmen)", text:"Ingesteld → werkelijk bij 4 °C buiten: 16→18.6, 18→19.8, 20→21.1"},{title:"CV-advies", text:"Onder ±-13 °C buiten haalt de airco de dagtemperatuur niet meer."}],
+  log:[{ts:now-600, text:"Zou instellen: 07:00 airco auto 19.5 °C (doel kamer 21.0 °C) — voorverwarmen", applied:false, kind:"advice"}], params:{a:0.057, sE:0.4}, last_learn:{} };
+const calls = [];
+const hass = { connection:{ subscribeMessage: async (cb, msg) => { setTimeout(()=>cb(data), 10); return () => {}; } },
+  callWS: async (m) => { calls.push(m); window.CALLS = calls; if (m.type.endsWith("/detail")) return {...detail, area_id:m.area_id}; return null; } };
+const p = document.querySelector("klimaat-mpc-panel"); p.narrow = false; p.hass = hass;
+window.PANEL = p;
+</script></body></html>

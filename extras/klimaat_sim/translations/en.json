@@ -1,0 +1,11 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Klimaat Sim",
+        "description": "Maakt een virtueel huis aan: 2 kamers met nep-airco, nep-CV (woonkamer), sensoren, zonnepanelen, netmeter, stroomprijs met verwachting en een weerbericht. Er wordt niets echt aangestuurd."
+      }
+    },
+    "abort": { "already_configured": "Klimaat Sim is al ingesteld." }
+  }
+}

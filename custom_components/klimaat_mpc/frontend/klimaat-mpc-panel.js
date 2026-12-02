@@ -1,0 +1,882 @@
+/* Klimaat MPC dashboard panel — vanilla web component, no build step, no external deps. */
+const DOMAIN = "klimaat_mpc";
+const MODE_LABEL = { auto: "Automatisch", heat: "Verwarmen", cool: "Koelen", off: "Uit" };
+const MODE_SHORT = [["auto", "Auto", "⟳"], ["heat", "Warm", "🔥"], ["cool", "Koel", "❄"], ["off", "Uit", "⏻"]];
+const SETBACK_LABEL = { auto: "Airco blijft op auto", optimal: "MPC mag airco uitzetten", regime: "Alleen verwarmen/koelen (seizoen)" };
+const CV_LABEL = { off: "Uit", assist: "Bijspringen als airco het niet trekt", assist_primary: "Bijspringen + primair onder drempel" };
+const ACT_LABEL = { heating: "verwarmt", cooling: "koelt", idle: "stand-by", off: "uit", fan: "ventileert", drying: "droogt" };
+const AIRCO_MODE = { heat_cool: "auto", auto: "auto", heat: "verwarmen", cool: "koelen", off: "uit", dry: "drogen", fan_only: "ventilator" };
+const COLORS = {
+  T: "#ff7043", target: "#43a047", sp: "#1e88e5", out: "#9e9e9e", pred: "#ff7043", base: "#ab47bc",
+  teff: "#26a69a", band: "rgba(67,160,71,0.13)", pv: "#f9a825", elec: "#1e88e5", price: "#e53935", hum: "#29b6f6", cv: "#d84315",
+};
+const FINDING_ICON = [["Warmteverlies", "🏠"], ["Zon", "☀️"], ["offset", "🎯"], ["capaciteit", "⚡"], ["CV", "🔥"],
+  ["Regel", "⏱"], ["Voorspel", "📈"], ["Komende", "📅"]];
+
+const fmt = (v, d = 1, u = "") => (v === null || v === undefined || Number.isNaN(v) ? "–" : `${Number(v).toFixed(d).replace(".", ",")}${u}`);
+const hhmm = (ts) => new Date(ts * 1000).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" });
+const dayhhmm = (ts) => new Date(ts * 1000).toLocaleString("nl-NL", { weekday: "short", hour: "2-digit", minute: "2-digit" });
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const info = (text) => `<span class="info" tabindex="0" title="${esc(text)}">i</span>`;
+
+class KlimaatMpcPanel extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._data = null;
+    this._tab = "overview";
+    this._room = null;
+    this._hours = 48;
+    this._detail = null;
+    this._detailTs = 0;
+    this._showHidden = false;
+    this._editing = false;
+    this._charts = {};
+    this._open = new Set();
+    this._introHidden = false;
+    this.shadowRoot.addEventListener("focusin", (e) => { if (e.target.matches("input,select")) this._editing = true; });
+    this.shadowRoot.addEventListener("focusout", () => { this._editing = false; });
+    this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
+    this.shadowRoot.addEventListener("change", (e) => this._onChange(e));
+    this._resize = () => this._render();
+    try {
+      const t = localStorage.getItem("klimaat_mpc_tab"); if (t) this._tab = t;
+      this._introHidden = localStorage.getItem("klimaat_mpc_intro") === "hidden";
+    } catch (e) { /* ignore */ }
+  }
+
+  set hass(h) {
+    const first = !this._hass;
+    this._hass = h;
+    if (first) this._subscribe();
+    const mb = this.shadowRoot.querySelector("ha-menu-button");
+    if (mb) mb.hass = h;
+  }
+  set narrow(n) { this._narrow = n; const mb = this.shadowRoot.querySelector("ha-menu-button"); if (mb) mb.narrow = n; }
+  set panel(p) { this._panel = p; }
+
+  connectedCallback() {
+    window.addEventListener("resize", this._resize);
+    if (this._hass && !this._unsub) this._subscribe();
+    this._timer = setInterval(() => { if (this._tab === "analysis") this._loadDetail(); }, 60000);
+    this._render();
+  }
+  disconnectedCallback() {
+    window.removeEventListener("resize", this._resize);
+    clearInterval(this._timer);
+    if (this._unsub) { this._unsub.then((u) => u && u()).catch(() => {}); this._unsub = null; }
+  }
+
+  _subscribe() {
+    if (!this._hass || this._unsub) return;
+    this._unsub = this._hass.connection.subscribeMessage((msg) => {
+      this._data = msg;
+      if (!this._room) {
+        const r = (msg.rooms || []).find((x) => x.controllable && !x.hidden) || (msg.rooms || [])[0];
+        if (r) this._room = r.area_id;
+      }
+      if (this._tab === "analysis" && Date.now() - this._detailTs > 60000) this._loadDetail();
+      if (!this._editing) this._render();
+    }, { type: `${DOMAIN}/subscribe` });
+    this._unsub.catch((err) => { this._error = err.message || String(err); this._render(); });
+  }
+
+  async _loadDetail() {
+    if (!this._hass || !this._room) return;
+    try {
+      this._detail = await this._hass.callWS({ type: `${DOMAIN}/detail`, area_id: this._room, hours: this._hours });
+      this._detailTs = Date.now();
+      if (!this._editing) this._render();
+    } catch (err) {
+      this._error = err.message || String(err);
+      this._render();
+    }
+  }
+
+  async _ws(msg) {
+    try { await this._hass.callWS(msg); this._error = null; }
+    catch (err) { this._error = err.message || String(err); this._render(); }
+  }
+  _setRoom(area_id, key, value) { return this._ws({ type: `${DOMAIN}/set_room`, area_id, key, value }); }
+  _setGlobal(key, value) { return this._ws({ type: `${DOMAIN}/set_global`, key, value }); }
+
+  // ------------------------------------------------------------------ events
+  _goto(tab) {
+    this._tab = tab;
+    try { localStorage.setItem("klimaat_mpc_tab", tab); } catch (err) { /* ignore */ }
+    if (tab === "analysis") this._loadDetail();
+    const c = this.shadowRoot.querySelector(".content");
+    this._render();
+    if (c) this.shadowRoot.querySelector(".content").scrollTop = 0;
+  }
+
+  _onClick(e) {
+    const el = e.target.closest("[data-act]");
+    if (!el) return;
+    const a = el.dataset.act;
+    const room = el.dataset.room;
+    if (a === "tab") {
+      this._goto(el.dataset.tab);
+    } else if (a === "analyse") {
+      this._room = room; this._detail = null; this._goto("analysis");
+    } else if (a === "step") {
+      const r = this._roomById(room);
+      const key = el.dataset.key;
+      const v = Math.round((Number(r.settings[key]) + Number(el.dataset.delta)) * 10) / 10;
+      r.settings[key] = v;
+      this._setRoom(room, key, v);
+      this._render();
+    } else if (a === "control-mode") {
+      const nv = el.dataset.v === "active";
+      if (nv === !!this._data.settings.active_control) return;
+      if (nv && !confirm("Klimaat MPC gaat je airco('s) en CV nu echt aansturen.\n\nJe kunt altijd terug naar 'Observeren'. Doorgaan?")) return;
+      this._data.settings.active_control = nv;
+      this._setGlobal("active_control", nv);
+      this._render();
+    } else if (a === "toggle-global") {
+      const key = el.dataset.key;
+      const nv = !this._data.settings[key];
+      this._data.settings[key] = nv;
+      this._setGlobal(key, nv);
+      this._render();
+    } else if (a === "room-mode") {
+      const r = this._roomById(room);
+      if (r) r.settings.room_mode = el.dataset.v;
+      this._setRoom(room, "room_mode", el.dataset.v);
+      this._render();
+    } else if (a === "hours") {
+      this._hours = Number(el.dataset.h); this._loadDetail(); this._render();
+    } else if (a === "show-hidden") {
+      this._showHidden = !this._showHidden; this._render();
+    } else if (a === "intro") {
+      this._introHidden = !this._introHidden;
+      try { localStorage.setItem("klimaat_mpc_intro", this._introHidden ? "hidden" : "shown"); } catch (err) { /* ignore */ }
+      this._render();
+    } else if (a === "reset") {
+      if (confirm("Het geleerde model van deze kamer wissen? Het leren begint dan opnieuw.")) this._ws({ type: `${DOMAIN}/reset_model`, area_id: room });
+    } else if (a === "details") {
+      const id = el.dataset.id;
+      if (this._open.has(id)) this._open.delete(id); else this._open.add(id);
+    }
+  }
+
+  _onChange(e) {
+    const el = e.target;
+    const scope = el.dataset.scope;
+    if (!scope) {
+      if (el.dataset.act === "room-select") { this._room = el.value; this._detail = null; this._loadDetail(); this._render(); }
+      return;
+    }
+    const key = el.dataset.key;
+    let v;
+    if (el.type === "checkbox") v = el.checked;
+    else if (el.type === "number") { v = Number(el.value); if (Number.isNaN(v)) return; }
+    else v = el.value;
+    if (scope === "room") {
+      const r = this._roomById(el.dataset.room);
+      if (r) { r.settings[key] = v; if (key === "hidden") { r.hidden = v; r.settings.hidden_set = true; } }
+      this._setRoom(el.dataset.room, key, v);
+    } else {
+      if (key === "active_control" && v && !confirm("Klimaat MPC gaat je airco('s) en CV nu echt aansturen. Doorgaan?")) { el.checked = false; return; }
+      this._data.settings[key] = v;
+      this._setGlobal(key, v);
+    }
+    this._editing = false;
+    setTimeout(() => this._render(), 50);
+  }
+
+  _roomById(id) { return (this._data?.rooms || []).find((r) => r.area_id === id); }
+
+  // ------------------------------------------------------------------ render
+  _render() {
+    const root = this.shadowRoot;
+    const d = this._data;
+    const scrollY = root.querySelector(".content")?.scrollTop || 0;
+    let body;
+    if (this._error && !d) body = `<div class="card err">${esc(this._error)}</div>`;
+    else if (!d) body = `<div class="card loading"><div class="spinner"></div>Klimaat MPC laden…</div>`;
+    else if (this._tab === "analysis") body = this._analysis(d);
+    else if (this._tab === "settings") body = this._settings(d);
+    else if (this._tab === "help") body = this._help(d);
+    else body = this._overview(d);
+    const tabs = [["overview", "Overzicht"], ["analysis", "Analyse"], ["settings", "Instellingen"], ["help", "Uitleg"]];
+    root.innerHTML = `<style>${CSS}</style>
+      <div class="toolbar">
+        <ha-menu-button></ha-menu-button>
+        <div class="title">Klimaat</div>
+        <nav class="tabs">${tabs.map(([k, l]) =>
+          `<button class="tab ${this._tab === k ? "sel" : ""}" data-act="tab" data-tab="${k}">${l}</button>`).join("")}</nav>
+      </div>
+      <div class="content"><div class="wrap">${this._error && d ? `<div class="card err">${esc(this._error)}</div>` : ""}${body}</div></div>`;
+    const mb = root.querySelector("ha-menu-button");
+    if (mb) { mb.hass = this._hass; mb.narrow = this._narrow; }
+    const c = root.querySelector(".content");
+    if (c) c.scrollTop = scrollY;
+    root.querySelectorAll("details[data-id]").forEach((el) => { if (this._open.has(el.dataset.id)) el.open = true; });
+    this._bindCharts();
+  }
+
+  // group rooms (already sorted by floor level) under their floor; name "" = no heading needed
+  _byFloor(rooms) {
+    const floors = [];
+    for (const r of rooms) {
+      const key = r.floor?.id || "none";
+      let f = floors.find((x) => x.key === key);
+      if (!f) { f = { key, name: r.floor?.name || "Zonder verdieping", rooms: [] }; floors.push(f); }
+      f.rooms.push(r);
+    }
+    if (floors.length === 1 && floors[0].key === "none") floors[0].name = "";
+    return floors;
+  }
+
+  // ------------------------------------------------------------------ overview
+  _controlCard(d) {
+    const s = d.settings;
+    const active = !!s.active_control;
+    const n = d.rooms.filter((r) => r.controllable).length;
+    return `<div class="card hero ${active ? "is-active" : "is-observe"}">
+      <div class="hero-top">
+        <div>
+          <div class="eyebrow">Regelmodus</div>
+          <div class="hero-title">${active ? "MPC regelt je klimaat" : "MPC kijkt alleen mee"}</div>
+          <div class="muted">${active
+            ? `De airco wordt alleen bij een schemawissel, thuiskomst/vertrek of een echte afwijking bijgesteld. ${n} kamer(s).`
+            : `Er wordt niets aangestuurd. In het logboek per kamer zie je wat MPC <i>zou</i> doen. ${n} kamer(s) gekoppeld.`}</div>
+        </div>
+        <div class="seg big" role="group">
+          <button class="${active ? "" : "sel"}" data-act="control-mode" data-v="observe">👁 Observeren</button>
+          <button class="${active ? "sel" : ""}" data-act="control-mode" data-v="active">⚡ Actief regelen</button>
+        </div>
+      </div>
+      <div class="hero-row">
+        <button class="switch-row" data-act="toggle-global" data-key="vacation">
+          <span class="sw ${s.vacation ? "on" : ""}"><span></span></span>
+          <span><b>Vakantiemodus</b><small>${s.vacation ? `Aan — alle kamers op ${fmt(s.vacation_temp, 1, "°")} (koelen pas boven ${fmt(s.vacation_cool_max, 0, "°")})` : "Uit — tik om alle kamers zuinig te laten wachten"}</small></span>
+        </button>
+        <span class="status-pill">${esc(d.status)}</span>
+      </div>
+    </div>`;
+  }
+
+  _introCard(d) {
+    if (this._introHidden) return "";
+    return `<div class="card intro">
+      <div class="intro-head"><b>Zo werkt Klimaat MPC</b><button class="link" data-act="intro">verbergen</button></div>
+      <div class="steps">
+        <div class="stepc"><span>1</span><b>Meten</b><small>Kamer-, buitentemperatuur, zon, prijs en wat de airco doet.</small></div>
+        <div class="stepc"><span>2</span><b>Leren</b><small>Hoe snel je kamer afkoelt, opwarmt door zon, en welke airco-stand welke kamertemperatuur geeft.</small></div>
+        <div class="stepc"><span>3</span><b>Plannen</b><small>Kijkt 30 uur vooruit en kiest het goedkoopste plan dat op tijd warm/koel is.</small></div>
+        <div class="stepc"><span>4</span><b>Aansturen</b><small>Zo min mogelijk wijzigingen (geen gepiep). Eerst alleen observeren.</small></div>
+      </div>
+      <button class="link" data-act="tab" data-tab="help">Meer uitleg →</button>
+    </div>`;
+  }
+
+  _tiles(d) {
+    const tile = (icon, label, value, sub, tip) => `<div class="tile" title="${esc(tip)}"><div class="ti">${icon}</div>
+      <div><div class="tl">${label}</div><div class="tv">${value}</div><div class="ts">${sub}</div></div></div>`;
+    const pv = d.has.pv
+      ? tile("☀️", "Zonnepanelen", fmt(d.pv_now, 2, " kW"), `verwacht 24 u: ${fmt(d.pv_forecast_24h, 1, " kWh")}`, "Opgewekt vermogen nu en verwachte opbrengst op basis van de weersverwachting")
+      : tile("☀️", "Zonnestraling", fmt(d.ghi, 0, " W/m²"), "berekend uit weer", "Geschatte zonnestraling: bepaalt hoeveel de zon je kamers opwarmt");
+    return `<div class="tiles">
+      ${tile("🌡", "Buiten", fmt(d.outdoor, 1, " °C"), d.has.forecast ? `verwachting: ${d.has.forecast} uur` : "geen weerverwachting", "Buitentemperatuur; de verwachting wordt gebruikt om vooruit te plannen")}
+      ${pv}
+      ${tile("€", "Stroomprijs", fmt(d.price_now, 3, ""), d.price_live ? (d.has.price_forecast ? "per kWh · verwachting ✓" : "per kWh · geen verwachting") : "per kWh · vaste prijs", "Met een prijsverwachting verschuift MPC verwarmen/koelen naar goedkope uren")}
+      ${tile(d.home ? "🏠" : "🚶", "Aanwezigheid", d.home ? "Thuis" : "Afwezig", d.home ? "schema wordt gevolgd" : "nacht-/afwezigtemperatuur", "Bepaald door de aanwezigheidssensor (optioneel)")}
+    </div>`;
+  }
+
+  _overview(d) {
+    const rooms = d.rooms.filter((r) => this._showHidden || !r.hidden);
+    const floors = this._byFloor(rooms);
+    const hiddenCount = d.rooms.filter((r) => r.hidden).length;
+    let html = this._controlCard(d) + this._introCard(d) + this._tiles(d);
+    if (!rooms.length) {
+      html += `<div class="card empty"><b>Nog geen kamers met een airco of CV</b><div class="muted">Koppel een klimaat-entiteit via Instellingen → Apparaten & diensten → Klimaat MPC → Configureren → Kamer koppelen.</div></div>`;
+    }
+    html += floors.map((f) => `
+      ${f.name ? `<h2 class="floor">${esc(f.name)}</h2>` : ""}
+      <div class="grid">${f.rooms.map((r) => this._roomCard(r, d)).join("")}</div>`).join("");
+    if (hiddenCount) {
+      html += `<div class="center"><button class="ghost" data-act="show-hidden">${this._showHidden ? "Verberg" : "Toon"} ${hiddenCount} verborgen kamer(s)</button>
+        <div class="muted small">Kamers zonder airco/CV zijn standaard verborgen. Aanpassen kan bij Instellingen.</div></div>`;
+    }
+    return html;
+  }
+
+  _roomState(r, d) {
+    if (r.T == null) return ["unknown", "Geen temperatuur"];
+    const act = r.airco?.action;
+    const diff = r.target != null ? r.T - r.target : 0;
+    if (r.cv && r.cv.on) return ["heat", "CV verwarmt"];
+    if (diff < -0.4) return ["heat", act === "heating" ? `Opwarmen naar ${fmt(r.target, 1, "°")}` : `Onder doel (${fmt(r.target, 1, "°")})`];
+    if (diff > 0.8) return ["cool", act === "cooling" ? `Afkoelen naar ${fmt(r.target, 1, "°")}` : `Boven doel (${fmt(r.target, 1, "°")})`];
+    return ["ok", "Op temperatuur"];
+  }
+
+  _roomCard(r, d) {
+    if (!r.controllable) {
+      return `<div class="card room mon ${r.hidden ? "dim" : ""}">
+        <div class="rt"><span class="name">${esc(r.name)}</span><span class="badge">alleen uitlezen</span></div>
+        <div class="big">${fmt(r.T, 1, "°")}<span class="hum">${r.H != null ? "💧" + fmt(r.H, 0, "%") : ""}</span></div>
+        <div class="muted small">Geen airco of CV gekoppeld.</div>
+        <div class="rt foot"><span></span><button class="link" data-act="analyse" data-room="${r.area_id}">analyse →</button></div></div>`;
+    }
+    const s = r.settings;
+    const a = r.airco;
+    const lk = r.locked || {};
+    const gs = d.settings;
+    let badge = ["ok", "MPC regelt"];
+    if (gs.vacation) badge = ["info", "Vakantie"];
+    if (!gs.active_control) badge = ["muted", "Observeert"];
+    if (s.control === false) badge = ["muted", "Niet meeregelen"];
+    if (r.manual_until) badge = ["warn", `Handmatig tot ${hhmm(r.manual_until)}`];
+    if (r.override) badge = ["warn", `Override tot ${hhmm(r.override.until)}`];
+    const [st, stText] = this._roomState(r, d);
+    // temperature bar
+    const vals = [s.night_temp, s.day_temp, r.T, r.target].filter((v) => v != null).map(Number);
+    const lo = Math.floor(Math.min(...vals) - 1), hi = Math.ceil(Math.max(...vals) + 1);
+    const pos = (v) => Math.max(0, Math.min(100, ((v - lo) / (hi - lo)) * 100));
+    const bar = r.T == null ? "" : `<div class="tbar" title="Huidige temperatuur (bolletje) t.o.v. het doel (streepje)">
+      <div class="track"><div class="fill ${st}" style="width:${pos(r.T)}%"></div>
+        ${r.target != null ? `<div class="tgt" style="left:${pos(r.target)}%"></div>` : ""}
+        <div class="cur ${st}" style="left:${pos(r.T)}%"></div></div>
+      <div class="scale"><span>${lo}°</span><span>${hi}°</span></div></div>`;
+    const tags = [];
+    if (r.window) tags.push(`<span class="tag">🪟 raam open</span>`);
+    if (r.cv && (r.cv.on || r.cv.commanded)) tags.push(`<span class="tag cv">🔥 CV ${r.cv.on ? "brandt" : "aan"}</span>`);
+    if (!r.planning_ok) tags.push(`<span class="tag warn">${esc(r.plan_reason || "nog geen plan")}</span>`);
+    const step = (key, label, tip) => `<div class="stepper" title="${esc(tip)}"><span class="lbl">${label}</span>
+      <button data-act="step" data-room="${r.area_id}" data-key="${key}" data-delta="-0.5" aria-label="lager">−</button>
+      <span class="val">${fmt(s[key], 1, "°")}</span>
+      <button data-act="step" data-room="${r.area_id}" data-key="${key}" data-delta="0.5" aria-label="hoger">+</button></div>`;
+    const conf = Math.round((r.confidence || 0) * 100);
+    const aircoTxt = a ? `${esc(AIRCO_MODE[a.mode] || a.mode || "?")} ${fmt(a.sp, 1, "°")}` : "–";
+    const nxt = r.next;
+    return `<div class="card room ${r.hidden ? "dim" : ""}">
+      <div class="rt"><span class="name">${esc(r.name)}</span><span class="badge ${badge[0]}">${esc(badge[1])}</span></div>
+      <div class="temp-row">
+        <div class="big">${fmt(r.T, 1, "°")}${r.H != null ? `<span class="hum">💧${fmt(r.H, 0, "%")}</span>` : ""}</div>
+        <div class="state ${st}">${esc(stText)}${a?.action ? `<small>airco ${esc(ACT_LABEL[a.action] || a.action)}</small>` : ""}</div>
+      </div>
+      ${bar}
+      <div class="stats">
+        <div><span>Doel nu</span><b>${fmt(r.target, 1, "°")}</b></div>
+        <div title="Voorspelling van het model"><span>Over 1 uur</span><b>${fmt(r.pred_1h, 1, "°")}</b></div>
+        ${a ? `<div title="Huidige stand van de airco. MPC ${lk.sp != null ? "adviseert " + fmt(lk.sp, 1, "°") : "heeft nog geen advies"}"><span>Airco staat op</span><b>${aircoTxt}</b></div>` : `<div><span>CV</span><b>${r.cv?.on ? "aan" : "uit"}</b></div>`}
+      </div>
+      ${nxt ? `<div class="next"><span class="nt">${hhmm(nxt.ts)}</span><div><b>Volgende stap:</b> ${esc(nxt.reason)}<small>${nxt.sp != null ? `kamer → ${fmt(nxt.teff, 1, "°")} · airco op ${fmt(nxt.sp, 1, "°")}` : "airco uit"}</small></div></div>` : ""}
+      ${tags.length ? `<div class="tags">${tags.join("")}</div>` : ""}
+      <div class="controls">
+        <div class="seg small" role="group" title="Wat mag deze kamer: automatisch verwarmen én koelen, alleen verwarmen, alleen koelen of uit">
+          ${MODE_SHORT.map(([k, l, ic]) => `<button class="${s.room_mode === k ? "sel" : ""}" data-act="room-mode" data-room="${r.area_id}" data-v="${k}">${ic} ${l}</button>`).join("")}
+        </div>
+        <div class="steppers">${step("day_temp", "Dag", "Gewenste temperatuur overdag (volgens schema)")}${step("night_temp", "Nacht/weg", "Temperatuur 's nachts en als niemand thuis is")}</div>
+      </div>
+      <div class="rt foot">
+        <div class="learn" title="Hoe zeker het model is over deze kamer. Groeit vanzelf als de airco een tijdje uit/stand-by staat (bijv. 's nachts).">
+          <span class="muted small">Leervoortgang ${conf}%</span><div class="lbar"><div style="width:${conf}%"></div></div></div>
+        <button class="link" data-act="analyse" data-room="${r.area_id}">analyse →</button></div>
+    </div>`;
+  }
+
+  // ------------------------------------------------------------------ analysis
+  _analysis(d) {
+    const rooms = d.rooms.filter((r) => !r.hidden || r.area_id === this._room);
+    const opt = (r) => `<option value="${r.area_id}" ${r.area_id === this._room ? "selected" : ""}>${esc(r.name)}</option>`;
+    const sel = `<select class="room-sel" data-act="room-select">${this._byFloor(rooms).map((f) => f.name
+      ? `<optgroup label="${esc(f.name)}">${f.rooms.map(opt).join("")}</optgroup>`
+      : f.rooms.map(opt).join("")).join("")}</select>`;
+    const hrs = `<div class="seg small">${[24, 48, 168].map((h) => `<button class="${this._hours === h ? "sel" : ""}" data-act="hours" data-h="${h}">${h === 168 ? "7 dagen" : h + " uur"}</button>`).join("")}</div>`;
+    const det = this._detail && this._detail.area_id === this._room ? this._detail : null;
+    const room = this._roomById(this._room);
+    let html = `<div class="card toolbar-card">${sel}${hrs}</div>`;
+    if (!det) return html + `<div class="card loading"><div class="spinner"></div>Gegevens laden…</div>`;
+    this._charts = this._buildCharts(det, room);
+    const p = det.plan;
+    if (p) {
+      const save = p.naive.energy - p.cost.energy;
+      html += `<div class="kpis">
+        <div class="kpi"><span>Verwacht verbruik</span><b>${fmt(p.cost.kwh, 1)} kWh</b><small>komende 30 uur</small></div>
+        <div class="kpi"><span>Eigen zonnestroom</span><b>${fmt(p.cost.self_kwh, 1)} kWh</b><small>${fmt(p.cost.gas_m3, 2)} m³ gas</small></div>
+        <div class="kpi"><span>Kosten</span><b>€ ${fmt(p.cost.energy + p.cost.gas, 2)}</b><small>${save >= 0.005 ? `€ ${fmt(save, 2)} goedkoper dan schema` : "≈ schema letterlijk volgen"}</small></div>
+        <div class="kpi"><span>Airco-wijzigingen</span><b>${p.cost.changes}</b><small>comfort ${p.cost.comfort < 0.5 ? "goed" : p.cost.comfort < 3 ? "redelijk" : "krap"} (schema: ${p.naive.comfort < 0.5 ? "goed" : p.naive.comfort < 3 ? "redelijk" : "krap"})</small></div>
+      </div>`;
+    }
+    html += `<div class="card"><h3>Temperatuur & voorspelling</h3>
+      <p class="explain">Links van de stippellijn “nu” zie je wat er gebeurd is, rechts wat het model verwacht. Het groene vlak is waar de temperatuur hoort te liggen. Oranje stippel = verwachting met het plan van MPC, paars = als je niets verandert.</p>
+      <div class="chart" data-chart="temp"></div>${this._legend(this._charts.temp)}</div>`;
+    html += `<div class="card"><h3>Zon, verbruik & prijs</h3>
+      <p class="explain">MPC probeert te verwarmen/koelen als de zon schijnt of stroom goedkoop is. Stippellijnen zijn verwachtingen.</p>
+      <div class="chart" data-chart="energy"></div>${this._legend(this._charts.energy)}</div>`;
+    if (this._charts.hum) html += `<div class="card"><h3>Luchtvochtigheid</h3><div class="chart" data-chart="hum"></div></div>`;
+    if (p) {
+      const now = Date.now() / 1000;
+      const evs = p.events.filter((e) => e.ts > now - 60).slice(0, 12);
+      html += `<div class="card"><h3>Plan voor de komende 30 uur</h3>
+        <p class="explain">Alleen op deze momenten wordt de airco aangepast${d.settings.active_control ? "" : " (nu in observeermodus: alleen advies)"}.</p>
+        <div class="timeline">${evs.length ? evs.map((e) => `<div class="ev">
+          <div class="evt">${dayhhmm(e.ts)}</div><div class="dot"></div>
+          <div class="evb"><b>${e.sp != null ? `Kamer → ${fmt(e.teff, 1, "°")}` : "Airco uit"}</b>
+            <span class="tag">${esc(e.reason)}</span>${e.cv ? `<span class="tag cv">CV ${e.cv === 2 ? "primair" : "stand-by"}</span>` : ""}
+            <small>${e.sp != null ? `airco ${esc(MODE_LABEL[e.mode] || e.mode)} op ${fmt(Math.round(e.sp * 2) / 2, 1, "°")}` : ""}</small></div></div>`).join("") : `<div class="muted">Geen wijzigingen gepland.</div>`}</div></div>`;
+    }
+    html += `<div class="card"><h3>Wat het model heeft geleerd</h3><div class="findings">${det.findings.map((f) => {
+      const ic = (FINDING_ICON.find(([k]) => f.title.includes(k)) || [0, "💡"])[1];
+      return `<div class="finding"><div class="fi">${ic}</div><div><b>${esc(f.title)}</b><div>${esc(f.text)}</div></div></div>`;
+    }).join("")}</div></div>`;
+    html += `<div class="card"><h3>Logboek</h3>
+      <p class="explain">${d.settings.active_control ? "✔ = uitgevoerd." : "Observeermodus: “Zou instellen” laat zien wat MPC gedaan zou hebben."}</p>
+      <div class="log">${det.log.length ? det.log.map((l) => `<div class="logline ${esc(l.kind)}"><span class="ld"></span><span class="lt">${dayhhmm(l.ts)}</span><span>${l.applied ? "✔ " : ""}${esc(l.text)}</span></div>`).join("") : `<div class="muted">Nog niets.</div>`}</div></div>`;
+    html += `<details class="card" data-id="params-${this._room}"><summary data-act="details" data-id="params-${this._room}">Geleerde parameters (technisch)</summary><pre>${esc(JSON.stringify(det.params, (k, v) => (typeof v === "number" ? Math.round(v * 1000) / 1000 : v), 1))}</pre></details>`;
+    return html;
+  }
+
+  _buildCharts(det, room) {
+    const h = det.history || [];
+    const p = det.plan;
+    const col = (i) => h.filter((r) => r[i] !== null && r[i] !== undefined).map((r) => [r[0], r[i]]);
+    const temp = [];
+    if (p) {
+      temp.push({ name: "Comfortband", band: true, color: COLORS.band,
+        lo: p.t.map((t, i) => [t, p.lo[i]]).filter((x) => x[1] != null), hi: p.t.map((t, i) => [t, p.hi[i]]).filter((x) => x[1] != null) });
+    }
+    temp.push({ name: "Kamer", color: COLORS.T, width: 2.4, pts: col(1), unit: "°C" });
+    temp.push({ name: "Doel", color: COLORS.target, width: 1.6, step: true, pts: col(5), unit: "°C" });
+    temp.push({ name: "Airco-instelling", color: COLORS.sp, width: 1.4, step: true, pts: col(4), unit: "°C" });
+    temp.push({ name: "Buiten", color: COLORS.out, width: 1.2, pts: col(3).concat(p ? p.t.map((t, i) => [t, p.tout[i]]) : []), unit: "°C", axis: "right" });
+    if (p) {
+      temp.push({ name: "Verwachting met plan", color: COLORS.pred, width: 2, dash: "6 4", pts: p.t.map((t, i) => [t, p.T[i]]), unit: "°C" });
+      temp.push({ name: "Verwachting zonder ingrijpen", color: COLORS.base, width: 1.4, dash: "2 4", pts: p.t.map((t, i) => [t, p.baseline[i]]), unit: "°C" });
+      temp.push({ name: "Gepland kamerdoel", color: COLORS.teff, width: 1.4, dash: "4 3", step: true, pts: p.t.map((t, i) => [t, p.teff[i]]).filter((x) => x[1] != null), unit: "°C" });
+    }
+    const energy = [
+      { name: "Zon (gemeten)", color: COLORS.pv, width: 1.8, pts: col(9), unit: "kW" },
+      { name: "Airco (gemeten)", color: COLORS.elec, width: 1.4, pts: col(11), unit: "kW" },
+      { name: "Stroomprijs", color: COLORS.price, width: 1.4, step: true, pts: col(10).concat(p ? p.t.map((t, i) => [t, p.price[i]]) : []), unit: "€/kWh", axis: "right" },
+    ];
+    if (p) {
+      energy.push({ name: "Zon (verwachting)", color: COLORS.pv, width: 1.8, dash: "6 4", pts: p.t.map((t, i) => [t, p.pv[i]]), unit: "kW" });
+      energy.push({ name: "Airco (gepland)", color: COLORS.elec, width: 1.6, dash: "6 4", pts: p.t.map((t, i) => [t, p.elec[i]]), unit: "kW" });
+      if (p.cv.some((v) => v > 0)) energy.push({ name: "CV (gepland, °C/u)", color: COLORS.cv, width: 1.4, dash: "3 3", pts: p.t.map((t, i) => [t, p.cv[i]]), unit: "°C/u" });
+    }
+    const hum = col(2).length ? [{ name: "Vochtigheid", color: COLORS.hum, width: 1.8, pts: col(2), unit: "%" }] : null;
+    const t0 = Math.min(...[h.length ? h[0][0] : Infinity, p ? p.t[0] : Infinity]);
+    const t1 = p ? p.t[p.t.length - 1] : (h.length ? h[h.length - 1][0] : Date.now() / 1000);
+    return { temp: { series: temp, t0, t1 }, energy: { series: energy.filter((s) => s.pts.length), t0, t1 }, hum: hum ? { series: hum, t0, t1: Date.now() / 1000 } : null };
+  }
+
+  _legend(c) {
+    return `<div class="legend">${c.series.map((s) => `<span><i style="background:${s.band ? s.color : "transparent"};border-top:2px ${s.dash ? "dashed" : "solid"} ${s.band ? "transparent" : s.color}"></i>${esc(s.name)}${s.axis === "right" ? " (rechter as)" : ""}</span>`).join("")}</div>`;
+  }
+
+  _bindCharts() {
+    this.shadowRoot.querySelectorAll("[data-chart]").forEach((el) => {
+      const c = this._charts[el.dataset.chart];
+      if (c) drawChart(el, c);
+    });
+  }
+
+  // ------------------------------------------------------------------ settings
+  _settings(d) {
+    const s = d.settings;
+    const num = (scope, key, val, opts = {}, room = "") => `<span class="numw"><input type="number" data-scope="${scope}" data-key="${key}" ${room ? `data-room="${room}"` : ""} value="${val}" step="${opts.step || 0.5}" ${opts.min != null ? `min="${opts.min}"` : ""} ${opts.max != null ? `max="${opts.max}"` : ""}>${opts.unit ? `<em>${opts.unit}</em>` : ""}</span>`;
+    const chk = (scope, key, val, room = "") => `<label class="sw-in"><input type="checkbox" data-scope="${scope}" data-key="${key}" ${room ? `data-room="${room}"` : ""} ${val ? "checked" : ""}><span class="sw"><span></span></span></label>`;
+    const selx = (key, val, labels, room) => `<select data-scope="room" data-key="${key}" data-room="${room}">${Object.entries(labels).map(([k, l]) => `<option value="${k}" ${val === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+    const tim = (key, val, room) => `<input type="time" data-scope="room" data-key="${key}" data-room="${room}" value="${esc(val)}">`;
+    const row = (label, input, help = "") => `<div class="srow"><span>${label}${help ? `<small>${help}</small>` : ""}</span><span class="sctl">${input}</span></div>`;
+    const sect = (icon, title, intro, rows) => `<div class="card"><h3>${icon} ${title}</h3>${intro ? `<p class="explain">${intro}</p>` : ""}${rows}</div>`;
+    const C = "°C";
+    let html = `<div class="sgrid">`;
+    html += sect("⚡", "Regelen", "", `
+      ${row("Actief regelen", chk("global", "active_control", s.active_control), "Uit = alleen observeren en adviseren, er wordt niets aangestuurd")}
+      ${row("Override-duur", num("global", "override_minutes", s.override_minutes, { step: 15, min: 15, unit: "min" }), "Hoe lang een temperatuur uit HomeKit of handmatige bediening van de airco voorrang krijgt")}`);
+    html += sect("✈", "Vakantie", "Alle kamers houden alleen een minimum/maximum aan.", `
+      ${row("Vakantiemodus", chk("global", "vacation", s.vacation))}
+      ${row("Minimaal", num("global", "vacation_temp", s.vacation_temp, { unit: C }), "Verwarmt pas onder deze temperatuur")}
+      ${row("Maximaal", num("global", "vacation_cool_max", s.vacation_cool_max, { unit: C }), "Koelt pas boven deze temperatuur")}`);
+    html += sect("☀️", "Zon als buffer", "Bij zonne-overschot mag MPC een kamer iets extra verwarmen/koelen, zodat je later minder stroom koopt.", `
+      ${row("Zonne-buffer gebruiken", chk("global", "solar_boost", s.solar_boost))}
+      ${row("Maximale buffer", num("global", "max_boost", s.max_boost, { step: 0.5, min: 0.5, max: 2, unit: C }), "Hoeveel boven/onder het doel")}`);
+    html += sect("€", "Energieprijzen", "Gebruikt om verwarmen met airco en CV te vergelijken en goedkope uren te kiezen.", `
+      ${row("Vaste stroomprijs", num("global", "fixed_price", s.fixed_price, { step: 0.01, unit: "€/kWh" }), "Alleen als er geen prijssensor is")}
+      ${row("Waarde teruglevering nu", num("global", "feed_in_price", s.feed_in_price, { step: 0.001, unit: "€/kWh" }), "Met saldering = gewoon de stroomprijs")}
+      ${row("Waarde teruglevering vanaf", `<input type="date" data-scope="global" data-key="feed_in_next_date" value="${esc(s.feed_in_next_date || "")}">`, "Bijv. einde salderingsregeling 1-1-2027")}
+      ${row("… daarna", num("global", "feed_in_price_next", s.feed_in_price_next, { step: 0.001, unit: "€/kWh" }), "Terugleververgoeding min terugleverkosten")}
+      ${row("Gasprijs", num("global", "gas_price", s.gas_price, { step: 0.01, unit: "€/m³" }))}
+      ${row("Rendement CV", num("global", "cv_efficiency", s.cv_efficiency, { step: 0.01, min: 0.5, max: 1.1 }), "0,95 = 95%")}
+      ${row("Basisverbruik huis", num("global", "base_load_kw", s.base_load_kw, { step: 0.05, unit: "kW" }), "Wordt automatisch geleerd als er een netsensor is")}`);
+    html += sect("⚖", "Comfort of zuinigheid", "Hogere comfort-weging = strakker op temperatuur. Hogere wisselstraf = nog minder airco-wijzigingen (minder gepiep).", `
+      ${row("Weging comfort", num("global", "comfort_weight", s.comfort_weight, { step: 0.5 }), "€ per °C² per uur afwijking")}
+      ${row("Straf per airco-wijziging", num("global", "switch_penalty", s.switch_penalty, { step: 0.05, unit: "€" }))}`);
+    html += `</div><h2 class="floor">Kamers</h2><p class="explain pad">Tik op een kamer om de instellingen te openen. Welke airco, CV en sensoren bij een kamer horen stel je in via Instellingen → Apparaten & diensten → Klimaat MPC → Configureren.</p>`;
+    const floorOf = {};
+    for (const f of this._byFloor(d.rooms)) floorOf[f.rooms[0].area_id] = f.name;
+    for (const r of d.rooms) {
+      const rs = r.settings;
+      const id = `room-${r.area_id}`;
+      if (floorOf[r.area_id]) html += `<h3 class="floor-sub">${esc(floorOf[r.area_id])}</h3>`;
+      html += `<details class="card acc" data-id="${id}"><summary data-act="details" data-id="${id}"><span class="chev">›</span><b>${esc(r.name)}</b>
+        ${r.controllable ? `<span class="badge ok">${r.airco ? "airco" : ""}${r.airco && r.cv ? " + " : ""}${r.cv ? "CV" : ""}</span>` : `<span class="badge muted">geen airco/CV</span>`}
+        ${r.hidden ? `<span class="badge muted">verborgen</span>` : ""}</summary>
+        <div class="acc-body">
+        ${row("Verbergen in overzicht", chk("room", "hidden", r.hidden, r.area_id), rs.hidden_set ? "" : "Automatisch: verborgen zolang er geen airco/CV gekoppeld is")}`;
+      if (r.controllable) {
+        html += `<h4>Temperaturen</h4>
+        ${row("Meeregelen", chk("room", "control", rs.control, r.area_id), "Uit = deze kamer niet aansturen")}
+        ${row("Dagtemperatuur", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id))}
+        ${row("Nacht / afwezig", num("room", "night_temp", rs.night_temp, { unit: C }, r.area_id))}
+        ${r.airco ? row("Maximaal bij nacht/afwezig", num("room", "cool_max", rs.cool_max, { unit: C }, r.area_id), "Koelt 's nachts/afwezig pas boven deze temperatuur") : ""}
+        ${row("Comforttolerantie", num("room", "comfort_tol", rs.comfort_tol, { step: 0.1, unit: C }, r.area_id), "Hoeveel onder het doel nog acceptabel is")}
+        <h4>Schema</h4>
+        ${row("Werkdag: dag van – tot", tim("weekday_start", rs.weekday_start, r.area_id) + tim("weekday_end", rs.weekday_end, r.area_id))}
+        ${row("Weekend: dag van – tot", tim("weekend_start", rs.weekend_start, r.area_id) + tim("weekend_end", rs.weekend_end, r.area_id))}
+        ${row("Maximaal voorverwarmen", num("room", "preheat_max", rs.preheat_max, { step: 15, unit: "min" }, r.area_id), "Hoe ver vóór de dagstart MPC mag beginnen. De dagtemperatuur blijft altijd staan tot de nacht begint.")}`;
+        if (r.airco) {
+          html += `<h4>Airco</h4>
+        ${row("Gedrag nacht/afwezig", selx("setback_mode", rs.setback_mode, SETBACK_LABEL, r.area_id))}
+        ${row("Max. wijzigingen per dag", num("room", "max_changes", rs.max_changes, { step: 1, min: 2 }, r.area_id), "Inclusief schemawissels")}
+        ${row("Tussentijdse correctie bij", num("room", "emergency_hyst", rs.emergency_hyst, { step: 0.1, unit: C }, r.area_id), "Afwijking voordat MPC één keer extra bijstelt")}
+        ${row("Min. tijd tussen correcties", num("room", "emergency_interval", rs.emergency_interval, { step: 15, unit: "min" }, r.area_id))}`;
+        }
+        if (r.cv) {
+          html += `<h4>CV</h4>
+        ${r.airco ? row("CV-strategie", selx("cv_strategy", rs.cv_strategy, CV_LABEL, r.area_id)) : ""}
+        ${r.airco ? row("CV primair onder", num("room", "cv_primary_below", rs.cv_primary_below, { unit: C }, r.area_id), "Buitentemperatuur (alleen bij strategie 'primair')") : ""}
+        ${r.airco ? row("CV springt bij na", num("room", "cv_assist_delay", rs.cv_assist_delay, { step: 5, unit: "min" }, r.area_id), "Airco op vol vermogen zonder dat het warmer wordt") : ""}
+        ${row("CV-thermostaat in rust", num("room", "cv_off_temp", rs.cv_off_temp, { unit: C }, r.area_id), "Stand van de CV-thermostaat als de CV niet nodig is")}`;
+        }
+        html += `<div class="rt foot"><span></span><button class="link danger" data-act="reset" data-room="${r.area_id}">Geleerd model wissen</button></div>`;
+      } else {
+        html += `<p class="explain">Koppel een airco of CV via Instellingen → Apparaten & diensten → Klimaat MPC → Configureren → Kamer koppelen.
+          Automatisch gevonden: ${esc(r.auto?.temperature_sensor || "geen temperatuursensor")}${r.auto?.climate ? ", " + esc(r.auto.climate) : ""}.</p>`;
+      }
+      html += `</div></details>`;
+    }
+    return html;
+  }
+
+  // ------------------------------------------------------------------ help
+  _help(d) {
+    const s = d.settings;
+    const card = (icon, title, body) => `<div class="card help"><h3>${icon} ${title}</h3>${body}</div>`;
+    return `<div class="card hero is-observe"><div class="eyebrow">Uitleg</div><div class="hero-title">Hoe Klimaat MPC werkt</div>
+      <div class="muted">MPC staat voor <i>Model Predictive Control</i>: een regelaar die een model van je huis leert, vooruitkijkt en dan het slimste plan kiest.</div></div>
+      <div class="sgrid">
+      ${card("🧭", "In het kort", `<ol>
+        <li><b>Meten</b> — elke minuut kamer- en buitentemperatuur, vochtigheid, zon, stroomprijs en wat de airco/CV doet.</li>
+        <li><b>Leren</b> — als de airco stilstaat (bijv. 's nachts) leert het model hoe snel de kamer afkoelt en hoeveel de zon opwarmt. Daarnaast leert het welke airco-stand welke kamertemperatuur oplevert.</li>
+        <li><b>Plannen</b> — elk kwartier rekent het 30 uur vooruit en kiest het goedkoopste plan dat op tijd op temperatuur is.</li>
+        <li><b>Aansturen</b> — alleen als je “Actief regelen” aanzet, en dan met zo min mogelijk wijzigingen.</li></ol>`)}
+      ${card("👁", "Observeren of actief regelen", `<p>Standaard <b>observeert</b> MPC alleen: het stuurt niets aan, maar schrijft in het logboek wat het <i>zou</i> doen (“Zou instellen: …”). Zo kun je eerst zien of je het eens bent met de keuzes.</p>
+        <p>Tevreden? Zet bovenaan het overzicht de schakelaar op <b>⚡ Actief regelen</b>. Je kunt altijd terug.</p>`)}
+      ${card("🔕", "Waarom zo weinig wijzigingen", `<p>Elke wijziging laat de airco piepen. Daarom past MPC de airco alleen aan bij:</p>
+        <ul><li>een wissel in het schema (dag ↔ nacht, eventueel iets eerder om voor te verwarmen);</li><li>thuiskomen of vertrekken, en vakantie;</li>
+        <li>één tussentijdse correctie als de kamer onverwacht flink afwijkt (ruime marge, instelbaar per kamer).</li></ul>
+        <p>De airco blijft op <b>auto</b>, zodat hij zelf tussen verwarmen en koelen kiest. De CV mag wel vrij schakelen.</p>`)}
+      ${card("🎯", "Airco-stand ≠ kamertemperatuur", `<p>Zet je de airco op 20°, dan wordt de kamer vaak niet precies 20° (bijvoorbeeld 21°, omdat de sensor in de airco anders meet). MPC leert dit verschil per kamer, per seizoen en bij verschillende buitentemperaturen, en kiest dan de stand die écht de gewenste kamertemperatuur geeft.</p>
+        <p>Bij “Wat het model heeft geleerd” (tab Analyse) zie je deze tabel, bijv. “ingesteld 16 → werkelijk 18,5”.</p>`)}
+      ${card("☀️", "Zon, weer en prijs", `<p>Met de weersverwachting weet MPC wanneer het kouder wordt en wanneer de zon de kamer gratis opwarmt; dan hoeft de airco minder. Met zonnepanelen en/of een dynamische stroomprijs schuift het verwarmen of koelen naar momenten met eigen zonnestroom of goedkope stroom.</p>`)}
+      ${card("🔥", "CV", `<p>De CV wordt alleen gebruikt als de airco het niet redt: bij strenge vorst, of als de airco al op vol vermogen draait en het toch niet warmer wordt. Met de strategie “primair” neemt de CV het onder een instelbare buitentemperatuur helemaal over.</p>`)}
+      ${card("📱", "HomeKit en zelf bedienen", `<p>Per kamer is er een klimaat-entiteit (<i>Klimaat &lt;kamer&gt;</i>) die je via de HomeKit-bridge kunt delen, met Uit / Verwarmen / Koelen / Automatisch, ventilatorsnelheid en swing.</p>
+        <ul><li>Temperatuur instellen in HomeKit = <b>override</b> voor ${fmt(s.override_minutes, 0)} minuten, daarna weer het schema.</li>
+        <li>Bedien je de airco met de afstandsbediening of app, dan pauzeert MPC die kamer ${fmt(s.override_minutes, 0)} minuten.</li>
+        <li>In observeermodus geeft de entiteit alles gewoon door aan de airco.</li></ul>`)}
+      ${card("✈", "Vakantie en afwezig", `<p><b>Vakantiemodus</b> zet alle kamers op minimaal ${fmt(s.vacation_temp, 1, "°")} en koelt pas boven ${fmt(s.vacation_cool_max, 0, "°")}. Met een aanwezigheidssensor gaat het huis bij vertrek automatisch naar de nacht-/afwezigtemperatuur.</p>`)}
+      ${card("🏢", "Kamers en verdiepingen", `<p>Alle ruimtes uit Home Assistant worden ingelezen en gegroepeerd per verdieping. Ruimtes zonder airco of CV zijn standaard verborgen; je kunt ze per kamer zichtbaar maken bij Instellingen.</p>`)}
+      ${card("📈", "Grafieken lezen", `<ul><li><b>Oranje lijn</b>: gemeten kamertemperatuur; <b>oranje stippel</b>: verwachting met het plan.</li>
+        <li><b>Paarse stippel</b>: verwachting als je niets verandert.</li><li><b>Groen vlak</b>: gewenste bandbreedte; <b>blauwe trap</b>: airco-stand.</li>
+        <li>Grijs gearceerd = toekomst. Beweeg over de grafiek voor exacte waarden.</li></ul>`)}
+      </div>`;
+  }
+}
+
+// ---------------------------------------------------------------------- chart
+function drawChart(el, c) {
+  const W = Math.max(300, el.clientWidth || 600);
+  const H = W < 500 ? 220 : 280;
+  const pad = { l: 40, r: 44, t: 10, b: 26 };
+  const t0 = c.t0, t1 = c.t1;
+  if (!isFinite(t0) || !isFinite(t1) || t1 <= t0) { el.innerHTML = `<div class="muted">Nog geen gegevens.</div>`; return; }
+  const range = (axis) => {
+    let lo = Infinity, hi = -Infinity;
+    for (const s of c.series) {
+      if ((s.axis || "left") !== axis) continue;
+      const pts = s.band ? s.lo.concat(s.hi) : s.pts;
+      for (const p of pts) { if (p[1] == null) continue; lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
+    }
+    if (!isFinite(lo)) return null;
+    const minSpan = Math.min(1, Math.max(0.02, Math.max(Math.abs(hi), Math.abs(lo)) * 0.2));
+    if (hi - lo < minSpan) { const m = (hi + lo) / 2; lo = m - minSpan / 2; hi = m + minSpan / 2; }
+    const padv = (hi - lo) * 0.08;
+    return [lo - padv, hi + padv];
+  };
+  const yl = range("left"), yr = range("right");
+  const X = (t) => pad.l + ((t - t0) / (t1 - t0)) * (W - pad.l - pad.r);
+  const Y = (v, ax) => { const r = (ax === "right" ? yr : yl) || [0, 1]; return pad.t + (1 - (v - r[0]) / (r[1] - r[0])) * (H - pad.t - pad.b); };
+  const path = (pts, ax, step) => {
+    let d = "", prev = null;
+    for (const p of pts) {
+      if (p[1] == null) { prev = null; continue; }
+      const x = X(p[0]).toFixed(1), y = Y(p[1], ax).toFixed(1);
+      if (prev && p[0] - prev[0] > 3600 * 1.5 && !step) { d += `M${x},${y}`; }
+      else if (!prev) d += `M${x},${y}`;
+      else d += step ? `H${x}V${y}` : `L${x},${y}`;
+      prev = p;
+    }
+    return d;
+  };
+  let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`;
+  const ticks = (r, n) => { const out = []; const st = niceStep((r[1] - r[0]) / n); for (let v = Math.ceil(r[0] / st) * st; v <= r[1]; v += st) out.push(+v.toFixed(4)); return out; };
+  if (yl) for (const v of ticks(yl, 5)) svg += `<line class="grid" x1="${pad.l}" x2="${W - pad.r}" y1="${Y(v)}" y2="${Y(v)}"/><text class="ax" x="${pad.l - 4}" y="${Y(v) + 4}" text-anchor="end">${+v.toFixed(2)}</text>`;
+  if (yr) for (const v of ticks(yr, 5)) svg += `<text class="ax" x="${W - pad.r + 4}" y="${Y(v, "right") + 4}">${+v.toFixed(2)}</text>`;
+  const span = t1 - t0;
+  const tstep = span > 4 * 86400 ? 86400 : span > 36 * 3600 ? 6 * 3600 : 3 * 3600;
+  const first = Math.ceil(t0 / tstep) * tstep;
+  for (let t = first; t <= t1; t += tstep) {
+    const x = X(t);
+    const lbl = tstep >= 86400 ? new Date(t * 1000).toLocaleDateString("nl-NL", { weekday: "short", day: "numeric" }) : (new Date(t * 1000).getHours() === 0 ? new Date(t * 1000).toLocaleDateString("nl-NL", { weekday: "short" }) : hhmm(t));
+    svg += `<line class="grid" x1="${x}" x2="${x}" y1="${pad.t}" y2="${H - pad.b}"/><text class="ax" x="${x}" y="${H - 8}" text-anchor="middle">${lbl}</text>`;
+  }
+  const nowX = X(Date.now() / 1000);
+  if (nowX > pad.l && nowX < W - pad.r) svg += `<rect class="future" x="${nowX}" y="${pad.t}" width="${W - pad.r - nowX}" height="${H - pad.t - pad.b}"/><line class="now" x1="${nowX}" x2="${nowX}" y1="${pad.t}" y2="${H - pad.b}"/><text class="ax" x="${nowX + 4}" y="${pad.t + 10}">nu</text>`;
+  for (const s of c.series) {
+    if (s.band) {
+      if (!s.lo.length) continue;
+      const top = s.hi.map((p) => `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`);
+      const bot = s.lo.slice().reverse().map((p) => `${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`);
+      svg += `<polygon points="${top.concat(bot).join(" ")}" fill="${s.color}" stroke="none"/>`;
+      continue;
+    }
+    svg += `<path d="${path(s.pts, s.axis, s.step)}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.5}" ${s.dash ? `stroke-dasharray="${s.dash}"` : ""} stroke-linejoin="round" stroke-linecap="round"/>`;
+  }
+  svg += `<line class="hover" x1="0" x2="0" y1="${pad.t}" y2="${H - pad.b}" style="display:none"/><rect class="capture" x="${pad.l}" y="${pad.t}" width="${W - pad.l - pad.r}" height="${H - pad.t - pad.b}" fill="transparent"/></svg><div class="tip" style="display:none"></div>`;
+  el.innerHTML = svg;
+  const cap = el.querySelector(".capture"), hl = el.querySelector(".hover"), tip = el.querySelector(".tip");
+  const nearest = (pts, t) => {
+    let best = null, bd = Infinity;
+    for (const p of pts) { const dd = Math.abs(p[0] - t); if (dd < bd) { bd = dd; best = p; } }
+    return best && bd < 3600 ? best : null;
+  };
+  const move = (ev) => {
+    const rect = el.querySelector("svg").getBoundingClientRect();
+    const cx = (ev.touches ? ev.touches[0].clientX : ev.clientX) - rect.left;
+    const t = t0 + ((cx - pad.l) / (W - pad.l - pad.r)) * (t1 - t0);
+    hl.setAttribute("x1", cx); hl.setAttribute("x2", cx); hl.style.display = "";
+    const rows = c.series.filter((s) => !s.band).map((s) => { const p = nearest(s.pts, t); return p && p[1] != null ? `<div><i style="background:${s.color}"></i>${esc(s.name)}: <b>${(+p[1]).toFixed(s.unit === "€/kWh" ? 3 : s.unit === "%" ? 0 : 2)}</b> ${s.unit || ""}</div>` : ""; }).join("");
+    tip.innerHTML = `<div class="muted">${dayhhmm(t)}</div>${rows}`;
+    tip.style.display = "";
+    const left = Math.min(cx + 12, W - 220);
+    tip.style.left = `${Math.max(0, left)}px`;
+  };
+  cap.addEventListener("mousemove", move);
+  cap.addEventListener("touchmove", move, { passive: true });
+  cap.addEventListener("mouseleave", () => { hl.style.display = "none"; tip.style.display = "none"; });
+}
+
+function niceStep(raw) {
+  const p = Math.pow(10, Math.floor(Math.log10(raw)));
+  const n = raw / p;
+  return (n < 1.5 ? 1 : n < 3 ? 2 : n < 7 ? 5 : 10) * p;
+}
+
+const CSS = `
+:host { display:block; height:100%; background: var(--primary-background-color); color: var(--primary-text-color);
+  font-family: var(--ha-font-family-body, var(--paper-font-body1_-_font-family, Roboto, system-ui, sans-serif));
+  --acc: var(--primary-color, #03a9f4); --ok:#2e9d5b; --warn:#e08a00; --heat:#f4511e; --cool:#1e88e5; --radius:18px;
+  --soft: color-mix(in srgb, var(--primary-text-color) 5%, transparent);
+  --soft2: color-mix(in srgb, var(--primary-text-color) 9%, transparent);
+  --line: var(--divider-color, rgba(127,127,127,.2)); }
+* { box-sizing:border-box; }
+.toolbar { display:flex; align-items:center; gap:8px; height:56px; padding:0 12px; background: var(--app-header-background-color, var(--primary-color)); color: var(--app-header-text-color, #fff); position:sticky; top:0; z-index:2; }
+.toolbar .title { font-size:20px; font-weight:400; margin-right:8px; }
+.tabs { display:flex; gap:2px; overflow-x:auto; scrollbar-width:none; }
+.tab { background:transparent; border:0; color:inherit; opacity:.7; padding:8px 14px; font-size:14px; cursor:pointer; border-radius:999px; white-space:nowrap; font-family:inherit; transition: background .15s, opacity .15s; }
+.tab:hover { opacity:1; background: rgba(255,255,255,.12); }
+.tab.sel { opacity:1; background: rgba(255,255,255,.2); font-weight:500; }
+.content { height: calc(100% - 56px); overflow-y:auto; padding:20px 16px 40px; }
+.wrap { max-width:1280px; margin:0 auto; }
+.card { background: var(--card-background-color, #fff); border-radius: var(--ha-card-border-radius, var(--radius)); box-shadow: var(--ha-card-box-shadow, none); padding:18px 20px; margin-bottom:14px; border: 1px solid var(--line); }
+.card.err { color: var(--error-color, #c62828); }
+.loading { display:flex; align-items:center; gap:12px; color: var(--secondary-text-color); }
+.spinner { width:18px; height:18px; border-radius:50%; border:2px solid var(--soft2); border-top-color: var(--acc); animation: spin 1s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+h2.floor { font-size:13px; font-weight:600; margin:26px 4px 10px; color: var(--secondary-text-color); text-transform:uppercase; letter-spacing:.08em; display:flex; align-items:center; gap:10px; }
+h2.floor::after { content:""; flex:1; height:1px; background: var(--line); }
+h3 { font-size:16px; font-weight:600; margin:0 0 10px; }
+h3.floor-sub { font-size:12px; font-weight:600; margin:18px 4px 8px; color: var(--secondary-text-color); text-transform:uppercase; letter-spacing:.08em; }
+h4 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color: var(--secondary-text-color); margin:18px 0 4px; font-weight:600; }
+.muted { color: var(--secondary-text-color); }
+.small { font-size:12px; }
+.explain { font-size:13px; color: var(--secondary-text-color); margin:-4px 0 12px; line-height:1.5; }
+.explain.pad { margin:0 4px 8px; }
+.center { text-align:center; margin:18px 0; }
+.empty { text-align:center; padding:28px; }
+/* hero */
+.hero { position:relative; overflow:hidden; padding:22px 22px 16px; }
+.hero::before { content:""; position:absolute; inset:0; opacity:.12; pointer-events:none; }
+.hero.is-active::before { background: linear-gradient(120deg, var(--ok), transparent 70%); }
+.hero.is-observe::before { background: linear-gradient(120deg, var(--acc), transparent 70%); }
+.hero > * { position:relative; }
+.hero-top { display:flex; justify-content:space-between; gap:18px; align-items:center; flex-wrap:wrap; }
+.hero-top > div:first-child { flex:1 1 320px; }
+.eyebrow { font-size:11px; text-transform:uppercase; letter-spacing:.1em; color: var(--secondary-text-color); font-weight:600; }
+.hero-title { font-size:24px; font-weight:500; margin:4px 0 6px; }
+.hero-row { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-top:16px; padding-top:14px; border-top:1px solid var(--line); }
+.status-pill { font-size:12px; color: var(--secondary-text-color); background: var(--soft); padding:5px 12px; border-radius:999px; }
+/* segmented */
+.seg { display:inline-flex; background: var(--soft); border-radius:999px; padding:3px; gap:2px; flex-wrap:wrap; }
+.seg button { border:0; background:transparent; color: var(--primary-text-color); font:inherit; font-size:13px; padding:6px 12px; border-radius:999px; cursor:pointer; white-space:nowrap; transition: background .15s, box-shadow .15s; }
+.seg button:hover { background: var(--soft2); }
+.seg button.sel { background: var(--card-background-color, #fff); box-shadow: 0 1px 3px rgba(0,0,0,.18); font-weight:600; }
+.seg.big button { font-size:14px; padding:10px 18px; }
+.seg.small button { font-size:12px; padding:5px 10px; }
+.hero.is-active .seg.big button.sel { background: var(--ok); color:#fff; }
+.hero.is-observe .seg.big button.sel { background: var(--acc); color:#fff; }
+/* switch */
+.switch-row { display:flex; align-items:center; gap:12px; background:none; border:0; color:inherit; font:inherit; cursor:pointer; text-align:left; padding:0; }
+.switch-row small { display:block; color: var(--secondary-text-color); font-size:12px; }
+.sw { width:40px; height:24px; border-radius:999px; background: var(--soft2); position:relative; flex:none; transition: background .2s; display:inline-block; }
+.sw span { position:absolute; top:3px; left:3px; width:18px; height:18px; border-radius:50%; background:#fff; box-shadow:0 1px 3px rgba(0,0,0,.3); transition: transform .2s; }
+.sw.on, .sw-in input:checked + .sw { background: var(--acc); }
+.sw.on span, .sw-in input:checked + .sw span { transform: translateX(16px); }
+.sw-in { display:inline-flex; cursor:pointer; }
+.sw-in input { position:absolute; opacity:0; width:0; height:0; }
+.sw-in input:focus-visible + .sw { outline:2px solid var(--acc); outline-offset:2px; }
+/* intro */
+.intro-head { display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; }
+.steps { display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:10px; margin-bottom:6px; }
+.stepc { background: var(--soft); border-radius:14px; padding:12px 14px; }
+.stepc span { display:inline-grid; place-items:center; width:24px; height:24px; border-radius:50%; background: var(--acc); color:#fff; font-size:12px; font-weight:700; margin-right:8px; }
+.stepc small { display:block; color: var(--secondary-text-color); margin-top:6px; line-height:1.45; font-size:12.5px; }
+/* tiles */
+.tiles { display:grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap:12px; margin-bottom:6px; }
+.tile { display:flex; gap:12px; align-items:center; background: var(--card-background-color, #fff); border:1px solid var(--line); border-radius: var(--radius); padding:14px 16px; }
+.ti { width:42px; height:42px; border-radius:12px; display:grid; place-items:center; font-size:20px; background: var(--soft); flex:none; font-weight:600; }
+.tl { font-size:12px; color: var(--secondary-text-color); }
+.tv { font-size:20px; font-weight:500; }
+.ts { font-size:11.5px; color: var(--secondary-text-color); }
+/* rooms */
+.grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap:14px; }
+.grid .card { margin:0; }
+.room { display:flex; flex-direction:column; gap:12px; transition: box-shadow .2s; }
+.room:hover { box-shadow: 0 4px 18px rgba(0,0,0,.08); }
+.room.dim { opacity:.55; }
+.rt { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.name { font-size:18px; font-weight:600; }
+.badge { font-size:11.5px; padding:3px 10px; border-radius:999px; background: var(--soft); color: var(--secondary-text-color); white-space:nowrap; font-weight:500; }
+.badge.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+.badge.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.badge.info { background: color-mix(in srgb, var(--acc) 15%, transparent); color: var(--acc); }
+.temp-row { display:flex; justify-content:space-between; align-items:flex-end; gap:10px; }
+.big { font-size:46px; font-weight:300; line-height:1; white-space:nowrap; letter-spacing:-.02em; }
+.hum { font-size:14px; color: var(--secondary-text-color); margin-left:8px; letter-spacing:0; }
+.state { text-align:right; font-size:14px; font-weight:600; }
+.state small { display:block; font-weight:400; font-size:12px; color: var(--secondary-text-color); }
+.state.heat { color: var(--heat); } .state.cool { color: var(--cool); } .state.ok { color: var(--ok); }
+.tbar .track { position:relative; height:8px; border-radius:999px; background: var(--soft2); }
+.tbar .fill { position:absolute; left:0; top:0; bottom:0; border-radius:999px; background: linear-gradient(90deg, var(--cool), var(--heat)); opacity:.35; }
+.tbar .tgt { position:absolute; top:-5px; width:3px; height:18px; margin-left:-1.5px; border-radius:2px; background: var(--primary-text-color); opacity:.7; }
+.tbar .cur { position:absolute; top:50%; width:16px; height:16px; margin:-8px 0 0 -8px; border-radius:50%; background: var(--ok); border:3px solid var(--card-background-color, #fff); box-shadow:0 1px 4px rgba(0,0,0,.3); }
+.tbar .cur.heat { background: var(--heat); } .tbar .cur.cool { background: var(--cool); }
+.tbar .scale { display:flex; justify-content:space-between; font-size:11px; color: var(--secondary-text-color); margin-top:4px; }
+.stats { display:grid; grid-template-columns: repeat(3, 1fr); gap:8px; }
+.stats > div { background: var(--soft); border-radius:12px; padding:8px 10px; }
+.stats span { display:block; font-size:11px; color: var(--secondary-text-color); }
+.stats b { font-size:15px; font-weight:600; }
+.next { display:flex; gap:12px; align-items:center; font-size:13px; padding:10px 12px; border-radius:12px; border:1px dashed var(--line); }
+.next .nt { font-weight:700; font-size:15px; color: var(--acc); }
+.next small { display:block; color: var(--secondary-text-color); }
+.tags { display:flex; flex-wrap:wrap; gap:6px; }
+.tag { font-size:11.5px; padding:2px 9px; border-radius:999px; background: var(--soft); margin-right:4px; }
+.tag.cv { background: color-mix(in srgb, var(--heat) 15%, transparent); color: var(--heat); }
+.tag.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
+.controls { display:flex; flex-direction:column; gap:10px; }
+.steppers { display:flex; gap:14px; flex-wrap:wrap; }
+.stepper { display:flex; align-items:center; gap:4px; font-size:13px; }
+.stepper .lbl { color: var(--secondary-text-color); margin-right:4px; }
+.stepper button { width:30px; height:30px; border-radius:50%; border:0; background: var(--soft2); color:inherit; cursor:pointer; font-size:17px; line-height:1; transition: background .15s; }
+.stepper button:hover { background: color-mix(in srgb, var(--acc) 25%, transparent); }
+.stepper .val { min-width:44px; text-align:center; font-weight:600; font-size:15px; }
+.foot { padding-top:10px; border-top:1px solid var(--line); }
+.learn { flex:1; max-width:220px; }
+.lbar { height:4px; border-radius:999px; background: var(--soft2); margin-top:4px; overflow:hidden; }
+.lbar div { height:100%; background: var(--acc); border-radius:999px; }
+.link { background:none; border:0; color: var(--acc); cursor:pointer; font:inherit; font-size:13px; font-weight:500; padding:4px; }
+.link.danger { color: var(--error-color, #c62828); }
+.ghost { background: var(--soft); border:0; color: inherit; font:inherit; font-size:13px; padding:8px 16px; border-radius:999px; cursor:pointer; margin-bottom:6px; }
+.info { display:inline-grid; place-items:center; width:15px; height:15px; border-radius:50%; background: var(--soft2); font-size:10px; font-style:italic; font-weight:700; margin-left:4px; cursor:help; }
+/* analysis */
+.toolbar-card { display:flex; gap:12px; align-items:center; flex-wrap:wrap; justify-content:space-between; }
+.room-sel { font-size:15px; padding:8px 12px; min-width:220px; }
+.kpis { display:grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap:12px; margin-bottom:14px; }
+.kpi { background: var(--card-background-color, #fff); border:1px solid var(--line); border-radius: var(--radius); padding:14px 16px; }
+.kpi span { display:block; font-size:12px; color: var(--secondary-text-color); }
+.kpi b { display:block; font-size:22px; font-weight:500; margin:2px 0; }
+.kpi small { font-size:11.5px; color: var(--secondary-text-color); }
+.timeline { position:relative; padding-left:4px; }
+.ev { display:grid; grid-template-columns: 92px 16px 1fr; gap:8px; align-items:start; padding:6px 0; position:relative; }
+.ev::before { content:""; position:absolute; left:99px; top:0; bottom:0; width:2px; background: var(--line); }
+.ev:first-child::before { top:14px; } .ev:last-child::before { bottom:calc(100% - 14px); }
+.evt { font-size:12.5px; color: var(--secondary-text-color); padding-top:2px; text-align:right; }
+.ev .dot { width:12px; height:12px; border-radius:50%; background: var(--acc); margin-top:4px; position:relative; z-index:1; border:2px solid var(--card-background-color, #fff); }
+.evb { font-size:13.5px; }
+.evb small { display:block; color: var(--secondary-text-color); margin-top:2px; }
+.evb .tag { margin-left:6px; }
+.findings { display:grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap:10px; }
+.finding { display:flex; gap:10px; font-size:13px; line-height:1.45; padding:12px; border-radius:14px; background: var(--soft); }
+.finding .fi { font-size:20px; }
+.finding b { display:block; margin-bottom:3px; }
+.log { max-height:360px; overflow-y:auto; font-size:13px; }
+.logline { display:grid; grid-template-columns: 10px 96px 1fr; gap:8px; align-items:baseline; padding:6px 0; border-bottom:1px solid var(--line); }
+.logline .ld { width:8px; height:8px; border-radius:50%; background: var(--secondary-text-color); opacity:.5; }
+.logline.plan .ld { background: var(--ok); opacity:1; } .logline.advice .ld { background: var(--acc); opacity:1; }
+.logline.user .ld { background: var(--warn); opacity:1; } .logline.emergency .ld { background: var(--heat); opacity:1; }
+.logline.mode .ld { background: var(--primary-text-color); opacity:1; }
+.logline.error { color: var(--error-color, #c62828); }
+.lt { color: var(--secondary-text-color); font-size:12px; }
+pre { font-size:11px; overflow-x:auto; }
+/* settings */
+.sgrid { display:grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap:14px; align-items:start; }
+.sgrid .card { margin:0; }
+select, input[type=number], input[type=time], input[type=date] { font: inherit; font-size:14px; padding:6px 8px; border-radius:10px; border:1px solid var(--line); background: var(--card-background-color); color: var(--primary-text-color); }
+select:focus, input:focus { outline:2px solid color-mix(in srgb, var(--acc) 50%, transparent); outline-offset:0; }
+input[type=number] { width:78px; text-align:right; }
+.numw { display:inline-flex; align-items:center; gap:6px; }
+.numw em { font-style:normal; font-size:12px; color: var(--secondary-text-color); min-width:34px; }
+.srow { display:flex; justify-content:space-between; align-items:center; gap:14px; padding:10px 0; border-bottom:1px solid var(--line); font-size:14px; }
+.srow:last-child { border-bottom:0; }
+.srow small { display:block; color: var(--secondary-text-color); font-size:12px; margin-top:2px; line-height:1.4; }
+.sctl { flex:none; display:flex; gap:6px; align-items:center; }
+.acc { padding:0; }
+.acc summary { list-style:none; cursor:pointer; font-size:15px; padding:16px 20px; display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+.acc summary::-webkit-details-marker { display:none; }
+.chev { display:inline-block; transition: transform .2s; font-size:20px; line-height:1; color: var(--secondary-text-color); }
+.acc[open] .chev { transform: rotate(90deg); }
+.acc-body { padding:0 20px 14px; }
+details:not(.acc) summary { cursor:pointer; }
+/* help */
+.help ol, .help ul { padding-left:20px; margin:6px 0; line-height:1.55; font-size:14px; }
+.help p { font-size:14px; line-height:1.55; margin:6px 0; }
+.help li { margin:4px 0; }
+/* charts */
+.chart { position:relative; width:100%; overflow:hidden; }
+.chart svg { display:block; }
+.chart .grid { stroke: var(--line); stroke-width:1; }
+.chart .ax { fill: var(--secondary-text-color); font-size:11px; }
+.chart .now { stroke: var(--primary-text-color); stroke-dasharray: 3 3; opacity:.6; }
+.chart .future { fill: var(--soft); }
+.chart .hover { stroke: var(--primary-text-color); opacity:.4; }
+.tip { position:absolute; top:8px; background: var(--card-background-color); border:1px solid var(--line); border-radius:12px; padding:8px 10px; font-size:12px; pointer-events:none; box-shadow:0 6px 20px rgba(0,0,0,.2); min-width:190px; }
+.tip i, .legend i { display:inline-block; width:14px; height:8px; margin-right:5px; vertical-align:middle; border-radius:2px; }
+.legend { display:flex; flex-wrap:wrap; gap:6px 14px; font-size:12px; color: var(--secondary-text-color); margin-top:8px; }
+@media (max-width: 600px) {
+  .content { padding:12px 10px 32px; } .toolbar .title { display:none; } .grid, .sgrid { grid-template-columns: 1fr; }
+  .big { font-size:40px; } .hero-title { font-size:20px; } .seg.big { width:100%; } .seg.big button { flex:1; }
+  .tiles { grid-template-columns: 1fr 1fr; } .tile { padding:10px 12px; } .ti { width:34px; height:34px; font-size:16px; } .tv { font-size:17px; }
+  .ev { grid-template-columns: 74px 16px 1fr; } .ev::before { left:81px; } .logline { grid-template-columns: 10px 76px 1fr; }
+  .srow { flex-wrap:wrap; } .sctl { margin-left:auto; }
+}
+`;
+
+if (!customElements.get("klimaat-mpc-panel")) customElements.define("klimaat-mpc-panel", KlimaatMpcPanel);

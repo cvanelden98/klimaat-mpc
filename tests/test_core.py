@@ -1,0 +1,176 @@
+"""Standalone test of the model core against a synthetic 'true' house.
+
+Run from the repo root:  python tests/test_core.py
+"""
+from __future__ import annotations
+
+import math
+import random
+import sys
+import time as _time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# appended (not prepended): the package has time.py/select.py platforms that must not shadow stdlib
+sys.path.append(str(Path(__file__).resolve().parents[1] / "custom_components" / "klimaat_mpc"))
+
+from core.learner import learn_step, offset_step, score_predictions  # noqa: E402
+from core.optimizer import optimise  # noqa: E402
+from core.pv import PVForecaster  # noqa: E402
+from core.schedule import build_segments  # noqa: E402
+from core.solar import irradiance  # noqa: E402
+from core.thermal import RoomModel, simulate  # noqa: E402
+
+random.seed(4)
+LAT, LON = 52.1, 5.1
+TZ = timezone(timedelta(hours=1))
+
+TRUE = {
+    "a": 0.06, "sE": 0.2, "sS": 1.6, "sW": 0.9, "c0": 0.15,
+    "qh": [2.4, 0.05], "qc": [2.2, -0.03], "tau": 0.5,
+    "db_h": 0.3, "db_c": 0.3, "db_auto": 1.5, "q_cv": 3.0,
+}
+
+
+def true_achieved(sp: float, tout: float) -> float:
+    # setting 20 -> 21, setting 16 -> 18.5
+    return sp + 1.0 - 0.375 * (sp - 20.0) - 0.03 * (tout - 7.0)
+
+
+def weather(t: datetime) -> tuple[float, float]:
+    d = (t - datetime(2026, 1, 1, tzinfo=TZ)).total_seconds() / 86400
+    tout = 3.0 + 4.0 * math.sin(2 * math.pi * (d - 0.375)) + 3.0 * math.sin(d / 3.0)
+    cloud = 50 + 45 * math.sin(d * 1.7)
+    return tout, max(0.0, min(100.0, cloud))
+
+
+def run() -> None:
+    t_start = _time.time()
+    model = RoomModel(nominal_kw=3.5)
+    pv = PVForecaster(kwp=0.0)
+    samples = []
+    start = datetime(2026, 1, 5, 0, 0, tzinfo=TZ)
+    T = 19.0
+    st = "idle"
+    days = 14
+    steps = days * 288
+    for i in range(steps):
+        now = start + timedelta(minutes=5 * i)
+        tout, cloud = weather(now)
+        ghi, g3 = irradiance(LAT, LON, now, cloud)
+        h = now.hour + now.minute / 60
+        day = 7 <= h < 22.5
+        # the user's current habit: 20 by day, 16 at night, auto mode
+        sp = 20.0 if day else 16.0
+        if i // 288 in (3, 8):
+            sp = 22.0 if day else 18.0
+        teff = true_achieved(sp, tout)
+        sim = simulate(TRUE, T, [tout], [g3], [teff], ["auto"], [0], [None], dt=5 / 60, init_state=st)
+        act = sim["airco"][0]
+        if act > 0:
+            st, action = "heat", "heating"
+        elif act < 0:
+            st, action = "cool", "cooling"
+        else:
+            st, action = "idle", "idle"
+        T = sim["T_end"] + random.gauss(0, 0.01)
+        meas = round(T + random.gauss(0, 0.03), 1)
+        pv_kw = max(0.0, 4.2 * ghi / 1000 * (0.9 if h < 12 else 0.75) + random.gauss(0, 0.05))
+        samples.append({"t": now.timestamp(), "T": meas, "To": round(tout, 1), "g": g3, "ghi": ghi,
+                        "sp": sp, "mode": "auto", "act": action, "cv": 0, "pw": None, "win": 0})
+        samples = samples[-400:]
+        learn_step(model, samples)
+        if i % 3 == 0:
+            offset_step(model, samples)
+        pv.learn(now.hour, ghi, pv_kw)
+
+    p = model.params()
+    print("learned passive a=%.3f (true 0.06) sE=%.2f sS=%.2f sW=%.2f c0=%.2f" % (p["a"], p["sE"], p["sS"], p["sW"], p["c0"]))
+    print("capacity heat q0=%.2f q1=%.3f (true 2.4, 0.05)  tau=%.2f (true 0.5)" % (p["qh"][0], p["qh"][1], p["tau"]))
+    print("offset heat:", [round(v, 3) for v in p["offset"]["heat"]], "samples", model.offset.count("heat"))
+    for spx in (16, 18, 20, 22):
+        print("   set %d -> learned %.2f true %.2f" % (spx, model.offset.achieved(spx, 5.0, "heat"), true_achieved(spx, 5.0)))
+    sp_for_21 = model.offset.setpoint_for(21.0, 5.0, "heat")
+    print("   setpoint for 21.0 room: %.2f (true achieved %.2f)" % (sp_for_21, true_achieved(sp_for_21, 5.0)))
+    print("balance point for 21C:", model.balance_point(21.0))
+    print("pv k noon:", round(pv.k[12].value, 2), "samples", pv.samples)
+
+    # ---------------------------------------------------------------- MPC
+    now = start + timedelta(days=days, hours=4)  # 04:00 -> next day period starts 07:00
+    n = 120
+    rs = {"day_temp": 21.0, "night_temp": 18.0, "cool_max": 26.0}
+    gs = {}
+    segs = build_segments(now, n, 900, rs, gs, True, 0, None, None)
+    print("segments:", [(s["key"], s["kind"], s["start"], s["end"]) for s in segs])
+    tout, g3, surplus, price = [], [], [], []
+    for k in range(n):
+        tk = now + timedelta(minutes=15 * k)
+        to, cl = weather(tk)
+        ghi, g = irradiance(LAT, LON, tk, cl)
+        tout.append(to)
+        g3.append(g)
+        surplus.append(max(0.0, pv.forecast(tk.hour, ghi, k / 4) - 0.4))
+        price.append(0.22 + 0.10 * (1 if 17 <= tk.hour < 21 else 0) - 0.05 * (1 if 1 <= tk.hour < 6 else 0))
+    prob = {
+        "n": n, "dt": 0.25, "t0": now.timestamp(), "step_s": 900, "T0": T,
+        "tout": tout, "g3": g3, "surplus": surplus, "price": price,
+        "feed_in": 0.05, "gas_price": 1.4, "cv_eff": 0.95,
+        "segments": segs, "locked": None, "room_mode": "auto", "setback_mode": "auto",
+        "has_airco": True, "has_cv": True, "cv_strategy": "assist", "cv_primary_below": -10.0,
+        "preheat_max_steps": 12, "coast_max_steps": 4, "max_changes": 8,
+        "switch_penalty": 0.10, "comfort_weight": 2.0, "comfort_tol": 0.3,
+        "solar_boost": True, "max_boost": 1.0, "params": model.params(),
+        "init_state": "idle", "baseline": {"teff": model.offset.achieved(16.0, tout[0], "heat"), "mode": "auto"},
+    }
+    t1 = _time.time()
+    res = optimise(prob)
+    print("optimiser: %d evaluations in %.2fs" % (res["evals"], _time.time() - t1))
+    for e in res["events"][:10]:
+        ts = datetime.fromtimestamp(e["ts"], TZ).strftime("%a %H:%M")
+        print("  %s  room->%s mode=%s airco_sp=%s  (%s)" % (
+            ts, e["teff"], e["mode"], None if e["sp"] is None else round(e["sp"] * 2) / 2, e["reason"]))
+    print("cost plan:", res["cost"])
+    print("cost naive:", res["naive_cost"])
+    # predicted temperature at 07:00
+    k7 = 12
+    print("predicted T at 07:00: %.2f (target 21)" % res["T"][k7])
+    # true house response to the plan's setpoints (closed loop with the true model)
+    Ttrue = T
+    st = "idle"
+    worst = 0.0
+    for k in range(96):
+        ev = [e for e in res["events"] if e["idx"] <= k][-1]
+        sp = None if ev["sp"] is None else round(ev["sp"] * 2) / 2
+        te = None if sp is None else true_achieved(sp, tout[k])
+        sim = simulate(TRUE, Ttrue, [tout[k]], [g3[k]], [te], [ev["mode"]], [0], [None], dt=0.25, init_state=st)
+        a = sim["airco"][0]
+        st = "heat" if a > 0 else ("cool" if a < 0 else "idle")
+        worst = max(worst, abs(sim["T_end"] - res["T"][k + 1]))
+        Ttrue = sim["T_end"]
+        if k in (12, 24, 48):
+            print("  +%2dh true %.2f predicted %.2f" % (k // 4, Ttrue, res["T"][k + 1]))
+    print("max |true - predicted| over 24h: %.2f K" % worst)
+    pend = [{"ts": now.timestamp() - 10, "T": 20.0, "h": "1h"}]
+    score_predictions(model, pend, now.timestamp(), 20.3)
+    print("total runtime %.1fs" % (_time.time() - t_start))
+    assert abs(p["a"] - 0.06) < 0.03, "heat loss not learned"
+    assert abs(model.offset.achieved(16, 5.0, "heat") - true_achieved(16, 5.0)) < 0.6, "offset 16 not learned"
+    assert abs(model.offset.achieved(20, 5.0, "heat") - true_achieved(20, 5.0)) < 0.6, "offset 20 not learned"
+    assert worst < 1.5, "prediction too far off"
+
+    # regression: an override must win over a locked (already running) day segment
+    noon = now + timedelta(hours=10)  # 14:00, inside the day period
+    ovr = {"target": 23.0, "start": noon.timestamp(), "until": noon.timestamp() + 3600}
+    segs_o = build_segments(noon, n, 900, rs, gs, True, 0, None, ovr)
+    occ_key = next(s["key"] for s in segs_o if s["key"].startswith("occ:"))
+    prob_o = dict(prob, t0=noon.timestamp(), segments=segs_o,
+                  locked={"key": occ_key, "teff": 21.0, "mode": "auto", "boost_delta": 0.0})
+    res_o = optimise(prob_o)
+    first = res_o["events"][0]
+    print("override first event:", first["key"], first["teff"])
+    assert first["key"].startswith("ovr:") and abs(first["teff"] - 23.0) < 0.01, "override ignored when locked"
+    print("ALL CHECKS PASSED")
+
+
+if __name__ == "__main__":
+    run()

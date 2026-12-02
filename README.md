@@ -1,0 +1,99 @@
+# Klimaat MPC
+
+Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assistant, per kamer.
+
+- **Leert per kamer**: warmteverlies, zonnewarmte per windrichting, interne warmte, airco-capaciteit
+  afhankelijk van buitentemperatuur, regelsnelheid, en vooral **welke airco-instelling welke
+  kamertemperatuur oplevert** (20 → 21, 16 → 18,5 …), apart voor verwarmen en koelen.
+- **Plant 30 uur vooruit** (stappen van 15 min) met weersverwachting (OpenWeatherMap of elk ander
+  weer-entity), zonne-opbrengst (zelflerend uit bewolking + zonnestand), dynamische stroomprijs en
+  gasprijs.
+- **Weinig gepiep**: de airco wordt alleen aangepast bij schemawissels (de dagstart eventueel
+  vervroegd om voor te verwarmen/koelen; de dagtemperatuur blijft altijd staan tot de nacht begint),
+  bij thuis/weg, vakantie, override, en één keer bij een grote afwijking (ruime hysterese, minimale
+  tijd ertussen). Standaard ±2 wijzigingen per dag.
+- **Teruglevering met datum**: de waarde van teruggeleverde stroom wisselt automatisch op een
+  datum (bijv. einde saldering 1-1-2027: daarna vergoeding min terugleverkosten).
+- **Airco blijft op auto**; de MPC kiest alleen de juiste instelling.
+- **CV springt bij** als de airco op vol vermogen draait en de kamer toch niet warmer wordt, of wordt
+  primair onder een in te stellen buitentemperatuur. De CV mag vrij schakelen.
+- **Zonne-buffer**: bij verwacht zonne-overschot mag de MPC (max. één keer per dag) de kamer iets
+  extra opwarmen/koelen om eigen stroom op te slaan in de woning.
+- **HomeKit-klaar**: per kamer een `climate`-entiteit met Uit / Verwarmen / Koelen / Automatisch,
+  ventilatorsnelheid, zwenken en ventilatormodus (gespiegeld van de airco), vochtigheid. Een
+  temperatuur instellen vanuit HomeKit = override van 1 uur (instelbaar).
+- **Observeermodus** (standaard): alles wordt berekend en geleerd, en in het logboek staat wat de
+  MPC *zou* doen. Met één knop (*Actief regelen*) neemt hij het over.
+- **Dashboard** in de zijbalk (*Klimaat*): overzicht per verdieping, analyse met grafieken
+  (gemeten, doelen, airco-instelling, buiten, voorspelling plan + voorspelling bij huidige
+  instelling, comfortband, zon, verbruik, prijs, vochtigheid), plan, bevindingen, logboek en alle
+  instellingen, plus een tab *Uitleg*. Kamers staan onder hun verdieping; kamers zonder airco/CV
+  zijn standaard verborgen.
+
+## Installatie (HACS)
+
+1. Zet deze map als repository op GitHub. HACS kan geen privé-repositories lezen, dus de repository
+   moet openbaar zijn. Hij staat daarmee niet in de standaard-HACS-winkel; alleen wie de URL kent,
+   voegt hem toe.
+2. HACS → ⋮ → *Aangepaste repositories* → URL van je repo, type **Integratie**.
+3. Installeer *Klimaat MPC* en herstart Home Assistant.
+4. *Instellingen → Apparaten & diensten → Integratie toevoegen → Klimaat MPC*.
+   Kies weer, buitentemperatuur, aanwezigheid, prijs, PV-vermogen en eventueel netvermogen (alles
+   optioneel).
+5. *Configureren → Kamer koppelen*: kies per kamer de airco, CV-thermostaat/-schakelaar,
+   temperatuur- en vochtigheidssensor, optioneel vermogensmeter en raamsensor. Kamers komen uit je
+   HA-ruimtes en zijn gesorteerd op verdieping. Kamers zonder airco/CV worden alleen uitgelezen.
+
+### HomeKit
+Neem in je HomeKit Bridge de entiteiten `climate.klimaat_<kamer>` op (en niet de airco zelf).
+Ventilatorsnelheid, zwenken en de automatische ventilatorstand verschijnen automatisch als de airco
+ze ondersteunt.
+
+## Hoe het leert
+
+| Wat | Wanneer geleerd |
+|---|---|
+| Warmteverlies, zon (oost/zuid/west), interne warmte | als de airco stilstaat (nacht, zon, uit) |
+| Instelling → werkelijke temperatuur | stabiele periodes (≥ 90 min zelfde instelling, temp. stabiel, airco actief) |
+| Max. verwarm-/koelsnelheid vs. buitentemp. | airco vol aan, ver van doel |
+| Regelsnelheid, start-hysterese | in de regelband / bij aanslaan |
+| CV-bijdrage | als de CV brandt |
+| Zonnepaneel-opbrengst per uur van de dag | elk 5 minuten uit PV-vermogen vs. geschatte instraling |
+| Basislast huis per uur | met netsensor + PV-sensor |
+
+De nauwkeurigheid wordt continu gemeten: elke planning legt voorspellingen voor +1, +3 en +6 uur
+vast en vergelijkt die later met de meting (*Voorspelfout 1 uur* en de analysepagina).
+
+**Tip:** het model wordt veel beter als de airco `hvac_action` (verwarmt/koelt/stand-by) doorgeeft,
+of als je een vermogensmeter van de airco koppelt. Zonder één van beide kan het niet zien wanneer
+de airco echt draait.
+
+## Entiteiten per kamer
+`climate` (HomeKit), dag-/nacht-/max-temperatuur, dagschema werkdag/weekend (`time`),
+CV-strategie, gedrag nacht/afwezig, *Meeregelen*, sensoren voor doel, MPC-airco-instelling,
+voorspelling 1 u/3 u, volgende actie (+ tijd), reden, voorspelfout, geleerde offset, afkoeling,
+gepland verbruik.
+
+Algemeen: *Actief regelen*, *Vakantiemodus*, *Zonne-buffer*, vakantie-temperaturen, override-duur,
+status, PV-verwachting komend uur / 24 uur, geschatte instraling.
+
+## Testen zonder Home Assistant
+`tests/test_core.py` (leren + plannen tegen een gesimuleerd huis) en `tests/test_closed_loop.py`
+(4 dagen regelen in gesloten lus) draaien met gewone Python:
+
+```
+python tests/test_core.py
+python tests/test_closed_loop.py
+```
+
+`tests/panel_mock.html` toont het dashboard met nepdata, via een willekeurige lokale webserver
+vanuit de repo-map.
+
+## Testen in Home Assistant met een nep-huis (`klimaat_sim`)
+`extras/klimaat_sim` is een virtueel huis: twee kamers (woonkamer met airco + CV,
+slaapkamer met airco), buitentemperatuur, zon, PV, net, stroomprijs met verwachting en een
+weer-entiteit met uurverwachting. De nep-airco haalt bewust niet precies zijn instelling, zodat je
+kunt zien dat Klimaat MPC het verschil leert. Voeg *Klimaat Sim* toe, koppel in Klimaat MPC alleen
+de *Sim*-entiteiten, en er wordt niets echts aangestuurd. Verwijder de integratie als je klaar bent.
+Hij zit bewust niet in HACS (HACS staat één integratie per repository toe): kopieer
+`extras/klimaat_sim` handmatig naar `/config/custom_components/`.

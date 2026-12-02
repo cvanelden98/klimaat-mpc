@@ -1,0 +1,1269 @@
+"""Runtime manager: reads Home Assistant, learns, plans (MPC) and controls every room."""
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import time
+from collections import deque
+from datetime import datetime, timedelta
+from typing import Any, Callable
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import ATTR_TEMPERATURE, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import HomeAssistant, State, callback
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from .const import (
+    CONF_AIRCO,
+    CONF_CV,
+    CONF_GRID,
+    CONF_GRID_INVERT,
+    CONF_HUM,
+    CONF_NOMINAL,
+    CONF_OUTDOOR,
+    CONF_POWER,
+    CONF_PRESENCE,
+    CONF_PRICE,
+    CONF_PV,
+    CONF_PV_KWP,
+    CONF_RATED_ELEC,
+    CONF_ROOMS,
+    CONF_TEMP,
+    CONF_WEATHER,
+    CONF_WINDOW,
+    CV_STRATEGIES,
+    DEFAULT_GLOBAL,
+    DEFAULT_ROOM,
+    DOMAIN,
+    HISTORY_DAYS,
+    HORIZON,
+    ROOM_MODES,
+    SAMPLE_S,
+    SETBACK_MODES,
+    SIGNAL_UPDATE,
+    STEP_S,
+)
+from .core.learner import learn_step, offset_step, score_predictions
+from .core.optimizer import optimise
+from .core.price import normalise, parse_prices, price_at
+from .core.pv import PVForecaster
+from .core.schedule import build_segments, parse_time
+from .core.solar import CONDITION_CLOUDS, irradiance
+from .core.thermal import RoomModel
+
+_LOGGER = logging.getLogger(__name__)
+
+BAD = (None, "", STATE_UNAVAILABLE, STATE_UNKNOWN)
+ACT_CODE = {"heating": 1, "cooling": -1, "idle": 0, "off": 0, None: 0}
+
+
+def _f(v: Any) -> float | None:
+    if v in BAD:
+        return None
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if math.isfinite(x) else None
+
+
+def _kw(state: State | None) -> float | None:
+    if state is None:
+        return None
+    v = _f(state.state)
+    if v is None:
+        return None
+    unit = (state.attributes.get("unit_of_measurement") or "").lower()
+    if unit == "w":
+        return v / 1000.0
+    if unit == "kw":
+        return v
+    return v / 1000.0 if abs(v) > 50 else v
+
+
+def _airco_mode(state: str | None) -> str | None:
+    if state in BAD:
+        return None
+    if state in ("heat_cool", "auto"):
+        return "auto"
+    if state in ("heat", "cool", "off"):
+        return state
+    return "other"
+
+
+class Room:
+    """One area of the house."""
+
+    def __init__(self, mgr: "KlimaatManager", area_id: str, name: str, floor: dict[str, Any] | None) -> None:
+        self.mgr = mgr
+        self.area_id = area_id
+        self.name = name
+        self.floor = floor or {"id": None, "name": "Zonder verdieping", "level": 999}
+        self.conf: dict[str, Any] = {}
+        self.auto: dict[str, str | None] = {}
+        self.settings: dict[str, Any] = dict(DEFAULT_ROOM)
+        self.model = RoomModel()
+        self.samples: deque[dict[str, Any]] = deque(maxlen=48)
+        self.history: list[list[Any]] = []
+        self.plan: dict[str, Any] | None = None
+        self.plan_ts = 0.0
+        self.plan_inputs: dict[str, Any] = {}
+        self.locked: dict[str, Any] | None = None
+        self.override: dict[str, Any] | None = None
+        self.pending: list[dict[str, Any]] = []
+        self.log: list[dict[str, Any]] = []
+        self.changes: list[float] = []
+        self.last_cmd: dict[str, Any] = {}
+        self.manual_until = 0.0
+        self.emerg_since: float | None = None
+        self.last_emergency = 0.0
+        self.cv_on = False
+        self.cv_assist_since: float | None = None
+        self.replan = True
+        self.now: dict[str, Any] = {}
+        self.last_learn: dict[str, Any] = {}
+        self.planning = False
+
+    # ------------------------------------------------------------------ config
+    @property
+    def airco(self) -> str | None:
+        return self.conf.get(CONF_AIRCO)
+
+    @property
+    def cv(self) -> str | None:
+        return self.conf.get(CONF_CV)
+
+    @property
+    def controllable(self) -> bool:
+        return bool(self.airco or self.cv)
+
+    def ent(self, key: str) -> str | None:
+        return self.conf.get(key) or self.auto.get(key)
+
+    def apply_conf(self, conf: dict[str, Any]) -> None:
+        self.conf = dict(conf or {})
+        self.model.nominal_kw = float(self.conf.get(CONF_NOMINAL) or 3.5)
+
+    # ------------------------------------------------------------------ reading
+    def read(self) -> dict[str, Any]:
+        hass = self.mgr.hass
+        st = hass.states.get
+        out: dict[str, Any] = {}
+        a = st(self.airco) if self.airco else None
+        t_ent = self.ent(CONF_TEMP)
+        T = _f(st(t_ent).state) if t_ent and st(t_ent) else None
+        if T is None and a is not None:
+            T = _f(a.attributes.get("current_temperature"))
+        h_ent = self.ent(CONF_HUM)
+        H = _f(st(h_ent).state) if h_ent and st(h_ent) else None
+        if H is None and a is not None:
+            H = _f(a.attributes.get("current_humidity"))
+        out["T"] = T
+        out["H"] = H
+        if a is not None and a.state not in BAD:
+            out["mode"] = _airco_mode(a.state)
+            out["raw_mode"] = a.state
+            out["sp"] = _f(a.attributes.get(ATTR_TEMPERATURE))
+            if out["sp"] is None:
+                lo = _f(a.attributes.get("target_temp_low"))
+                hi = _f(a.attributes.get("target_temp_high"))
+                if lo is not None and hi is not None:
+                    out["sp"] = (lo + hi) / 2
+            act = a.attributes.get("hvac_action")
+            out["act"] = str(act) if act not in BAD else None
+            out["attrs"] = a.attributes
+        else:
+            out["mode"] = None
+            out["sp"] = None
+            out["act"] = None
+            out["attrs"] = {}
+        out["available"] = a is not None and a.state not in BAD
+        p_ent = self.conf.get(CONF_POWER)
+        out["pw"] = _kw(st(p_ent)) if p_ent else None
+        if out["act"] is None and out["pw"] is not None and out["mode"] not in (None, "off", "other"):
+            pass  # learner derives activity from power
+        w_ent = self.conf.get(CONF_WINDOW)
+        ws = st(w_ent) if w_ent else None
+        out["win"] = 1 if ws is not None and ws.state in ("on", "open") else 0
+        cv_on = False
+        if self.cv:
+            c = st(self.cv)
+            if c is not None:
+                if self.cv.startswith("climate."):
+                    cact = c.attributes.get("hvac_action")
+                    if cact is not None:
+                        cv_on = cact == "heating"
+                    else:
+                        ct = _f(c.attributes.get(ATTR_TEMPERATURE))
+                        cc = _f(c.attributes.get("current_temperature"))
+                        cv_on = c.state == "heat" and ct is not None and cc is not None and cc < ct - 0.2
+                else:
+                    cv_on = c.state == "on"
+        out["cv"] = 1 if cv_on else 0
+        return out
+
+    # ------------------------------------------------------------------ helpers
+    def is_hidden(self) -> bool:
+        """Hidden by user choice; otherwise hidden when no climate entity (airco/CV) is linked."""
+        if self.settings.get("hidden_set"):
+            return bool(self.settings.get("hidden"))
+        return not (self.airco or self.cv)
+
+    def target_now(self) -> float | None:
+        if self.mgr.settings.get("vacation"):
+            return float(self.mgr.settings["vacation_temp"])
+        if self.override and self.override["until"] > time.time():
+            return float(self.override["target"])
+        if self.locked:
+            kind = self.locked.get("kind")
+            if kind == "occupied":
+                return float(self.locked.get("target", self.settings["day_temp"]))
+            if kind == "vacation":
+                return float(self.mgr.settings["vacation_temp"])
+            return float(self.settings["night_temp"])
+        return float(self.settings["day_temp"])
+
+    def add_log(self, text: str, applied: bool, kind: str = "info") -> None:
+        self.log.append({"ts": time.time(), "text": text, "applied": applied, "kind": kind})
+        self.log = self.log[-150:]
+        _LOGGER.debug("[%s] %s", self.name, text)
+
+    def changes_24h(self) -> int:
+        now = time.time()
+        self.changes = [c for c in self.changes if now - c < 86400]
+        return len(self.changes)
+
+    def airco_step(self) -> float:
+        a = self.mgr.hass.states.get(self.airco) if self.airco else None
+        step = _f(a.attributes.get("target_temp_step")) if a else None
+        return step if step and step > 0 else 0.5
+
+    def round_sp(self, sp: float) -> float:
+        a = self.mgr.hass.states.get(self.airco) if self.airco else None
+        step = self.airco_step()
+        v = round(sp / step) * step
+        if a is not None:
+            lo = _f(a.attributes.get("min_temp"))
+            hi = _f(a.attributes.get("max_temp"))
+            if lo is not None:
+                v = max(lo, v)
+            if hi is not None:
+                v = min(hi, v)
+        return round(v, 1)
+
+    # ------------------------------------------------------------------ persistence
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "locked": self.locked,
+            "override": self.override,
+            "pending": self.pending[-60:],
+            "log": self.log[-150:],
+            "changes": self.changes,
+            "last_emergency": self.last_emergency,
+        }
+
+    def load_state(self, d: dict[str, Any] | None) -> None:
+        if not d:
+            return
+        self.locked = d.get("locked")
+        self.override = d.get("override")
+        self.pending = d.get("pending") or []
+        self.log = d.get("log") or []
+        self.changes = d.get("changes") or []
+        self.last_emergency = float(d.get("last_emergency") or 0)
+
+
+class KlimaatManager:
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.conf: dict[str, Any] = {**entry.data, **entry.options}
+        self.settings: dict[str, Any] = dict(DEFAULT_GLOBAL)
+        self.rooms: dict[str, Room] = {}
+        self.pv = PVForecaster(kwp=float(self.conf.get(CONF_PV_KWP) or 0), base_load_kw=0.4)
+        self._store_settings = Store(hass, 1, f"{DOMAIN}.settings")
+        self._store_state = Store(hass, 1, f"{DOMAIN}.state")
+        self._store_hist = Store(hass, 1, f"{DOMAIN}.history")
+        self._unsubs: list[Callable[[], None]] = []
+        self._listeners: list[Callable[[], None]] = []
+        self.forecast: list[dict[str, Any]] = []
+        self.forecast_ts = 0.0
+        self.prices: list[tuple[datetime, datetime, float]] = []
+        self.home = True
+        self.away_since = time.time()
+        self.last_sample_bucket = 0
+        self.last_save_state = time.time()
+        self.last_save_hist = time.time()
+        self.status = "opstarten"
+        self.global_now: dict[str, Any] = {}
+        self._tick_lock = asyncio.Lock()
+
+    # ================================================================ setup
+    async def async_setup(self) -> None:
+        sdata = await self._store_settings.async_load() or {}
+        self.settings.update(sdata.get("global") or {})
+        room_settings = sdata.get("rooms") or {}
+        state = await self._store_state.async_load() or {}
+        hist = await self._store_hist.async_load() or {}
+        self.pv.load(state.get("pv"))
+        self.home = state.get("home", True)
+        self.away_since = state.get("away_since", time.time())
+
+        self.discover_rooms()
+        rooms_conf = self.conf.get(CONF_ROOMS) or {}
+        for area_id, room in self.rooms.items():
+            room.apply_conf(rooms_conf.get(area_id) or {})
+            room.settings.update(room_settings.get(area_id) or {})
+            room.model.load((state.get("models") or {}).get(area_id))
+            room.load_state((state.get("rooms") or {}).get(area_id))
+            room.history = hist.get(area_id) or []
+
+        self._unsubs.append(async_track_time_interval(self.hass, self._tick, timedelta(seconds=60)))
+        self.hass.async_create_task(self._tick(None))
+
+    async def async_unload(self) -> None:
+        for u in self._unsubs:
+            u()
+        self._unsubs.clear()
+        await self.async_save(all_=True)
+
+    def discover_rooms(self) -> None:
+        areg = ar.async_get(self.hass)
+        floors: dict[str, dict[str, Any]] = {}
+        try:
+            from homeassistant.helpers import floor_registry as fr
+
+            freg = fr.async_get(self.hass)
+            for fl in freg.async_list_floors():
+                floors[fl.floor_id] = {"id": fl.floor_id, "name": fl.name,
+                                       "level": fl.level if fl.level is not None else 500}
+        except Exception:  # noqa: BLE001 - older HA without floors
+            pass
+        ereg = er.async_get(self.hass)
+        dreg = dr.async_get(self.hass)
+        seen = set()
+        for area in areg.async_list_areas():
+            seen.add(area.id)
+            floor = floors.get(getattr(area, "floor_id", None) or "")
+            room = self.rooms.get(area.id)
+            if room is None:
+                room = Room(self, area.id, area.name, floor)
+                self.rooms[area.id] = room
+            else:
+                room.name = area.name
+                room.floor = floor or room.floor
+            room.auto = self._auto_entities(area.id, ereg, dreg)
+        for aid in list(self.rooms):
+            if aid not in seen:
+                self.rooms.pop(aid)
+
+    def _auto_entities(self, area_id: str, ereg, dreg) -> dict[str, str | None]:
+        ents: list[str] = [e.entity_id for e in er.async_entries_for_area(ereg, area_id)]
+        for dev in dr.async_entries_for_area(dreg, area_id):
+            for e in er.async_entries_for_device(ereg, dev.id):
+                if e.area_id in (None, area_id):
+                    ents.append(e.entity_id)
+        res: dict[str, str | None] = {CONF_TEMP: None, CONF_HUM: None, "climate": None}
+        for eid in sorted(set(ents)):
+            st = self.hass.states.get(eid)
+            if st is None or eid.startswith(f"climate.{DOMAIN}") :
+                continue
+            dc = st.attributes.get("device_class")
+            if eid.startswith("sensor.") and dc == "temperature" and res[CONF_TEMP] is None:
+                res[CONF_TEMP] = eid
+            elif eid.startswith("sensor.") and dc == "humidity" and res[CONF_HUM] is None:
+                res[CONF_HUM] = eid
+            elif eid.startswith("climate.") and res["climate"] is None:
+                reg = ereg.async_get(eid)
+                if reg is None or reg.platform != DOMAIN:
+                    res["climate"] = eid
+        return res
+
+    # ================================================================ persistence
+    async def async_save(self, all_: bool = False) -> None:
+        await self._store_settings.async_save({
+            "global": self.settings,
+            "rooms": {aid: r.settings for aid, r in self.rooms.items()},
+        })
+        await self._store_state.async_save({
+            "pv": self.pv.to_dict(),
+            "home": self.home,
+            "away_since": self.away_since,
+            "models": {aid: r.model.to_dict() for aid, r in self.rooms.items()},
+            "rooms": {aid: r.state_dict() for aid, r in self.rooms.items()},
+        })
+        self.last_save_state = time.time()
+        if all_ or time.time() - self.last_save_hist > 1800:
+            await self._store_hist.async_save({aid: r.history for aid, r in self.rooms.items() if r.history})
+            self.last_save_hist = time.time()
+
+    def save_settings_soon(self) -> None:
+        self._store_settings.async_delay_save(lambda: {
+            "global": self.settings,
+            "rooms": {aid: r.settings for aid, r in self.rooms.items()},
+        }, 2)
+
+    # ================================================================ listeners
+    @callback
+    def add_listener(self, cb: Callable[[], None]) -> Callable[[], None]:
+        self._listeners.append(cb)
+
+        def remove() -> None:
+            if cb in self._listeners:
+                self._listeners.remove(cb)
+
+        return remove
+
+    @callback
+    def notify(self) -> None:
+        async_dispatcher_send(self.hass, SIGNAL_UPDATE)
+        for cb in list(self._listeners):
+            try:
+                cb()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("listener failed")
+
+    # ================================================================ settings API
+    def set_global(self, key: str, value: Any) -> None:
+        if key not in DEFAULT_GLOBAL:
+            raise ValueError(f"onbekende instelling {key}")
+        old = self.settings.get(key)
+        self.settings[key] = value
+        if key == "vacation":
+            self.settings["vacation_since"] = time.time() if value else None
+            for r in self.rooms.values():
+                r.replan = True
+        if key == "active_control" and value and not old:
+            # take over: apply the current plan once
+            for r in self.rooms.values():
+                r.locked = None
+                r.manual_until = 0
+                r.replan = True
+                if r.controllable:
+                    r.add_log("Actief regelen ingeschakeld: plan wordt toegepast", True, "mode")
+        if key == "active_control" and not value and old:
+            for r in self.rooms.values():
+                if r.controllable:
+                    r.add_log("Actief regelen uitgeschakeld: alleen observeren", False, "mode")
+        for r in self.rooms.values():
+            r.replan = True
+        self.save_settings_soon()
+        self.notify()
+        self.hass.async_create_task(self._tick(None))
+
+    def set_room(self, area_id: str, key: str, value: Any) -> None:
+        room = self.rooms[area_id]
+        if key not in DEFAULT_ROOM:
+            raise ValueError(f"onbekende instelling {key}")
+        allowed = {"room_mode": ROOM_MODES, "setback_mode": SETBACK_MODES, "cv_strategy": CV_STRATEGIES}
+        if key in allowed and value not in allowed[key]:
+            raise ValueError(f"ongeldige waarde {value} voor {key}")
+        if key in ("weekday_start", "weekday_end", "weekend_start", "weekend_end"):
+            value = parse_time(value, DEFAULT_ROOM[key]).strftime("%H:%M")
+        room.settings[key] = value
+        if key == "hidden":
+            room.settings["hidden_set"] = True  # explicit choice beats the automatic default
+        if key in ("day_temp", "night_temp", "cool_max", "room_mode", "setback_mode", "cv_strategy"):
+            # user changed what the current segment means: re-apply once
+            room.locked = None
+        room.replan = True
+        self.save_settings_soon()
+        self.notify()
+        self.hass.async_create_task(self._tick(None))
+
+    def reset_model(self, area_id: str) -> None:
+        room = self.rooms[area_id]
+        nominal = room.model.nominal_kw
+        room.model = RoomModel(nominal)
+        room.pending = []
+        room.add_log("Model gereset", False, "info")
+        room.replan = True
+        self.notify()
+
+    # ================================================================ HomeKit entity hooks
+    async def async_user_set_temperature(self, room: Room, temp: float) -> None:
+        if not self.settings["active_control"]:
+            # observe mode: behave like the airco itself
+            await self._airco_call(room, sp=temp, mode=None, force=True)
+            room.add_log(f"Doorgegeven aan airco: {temp:.1f} °C (observeermodus)", True, "user")
+            return
+        now = time.time()
+        room.override = {"target": float(temp), "start": now,
+                         "until": now + 60 * float(self.settings["override_minutes"])}
+        room.manual_until = 0
+        room.replan = True
+        room.add_log(f"Override {temp:.1f} °C tot "
+                     f"{dt_util.as_local(dt_util.utc_from_timestamp(room.override['until'])).strftime('%H:%M')}",
+                     True, "user")
+        await self._tick(None)
+
+    async def async_user_set_mode(self, room: Room, mode: str) -> None:
+        if not self.settings["active_control"]:
+            await self._airco_call(room, sp=None, mode=mode, force=True)
+            room.add_log(f"Modus doorgegeven aan airco: {mode} (observeermodus)", True, "user")
+            return
+        room.settings["room_mode"] = mode
+        room.locked = None
+        room.replan = True
+        self.save_settings_soon()
+        room.add_log(f"Modus gewijzigd naar {mode}", True, "user")
+        await self._tick(None)
+
+    async def async_passthrough(self, room: Room, service: str, data: dict[str, Any]) -> None:
+        if not room.airco:
+            return
+        await self.hass.services.async_call("climate", service, {"entity_id": room.airco, **data}, blocking=True)
+
+    # ================================================================ main loop
+    async def _tick(self, _now: Any) -> None:
+        if self._tick_lock.locked():
+            return
+        async with self._tick_lock:
+            try:
+                await self._tick_inner()
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("Klimaat MPC tick failed")
+                self.status = "fout (zie log)"
+            self.notify()
+
+    async def _tick_inner(self) -> None:
+        now_ts = time.time()
+        now = dt_util.now()
+        g = self.read_global(now)
+        self.global_now = g
+        self._presence_update(g)
+        if now_ts - self.forecast_ts > 1800 or not self.forecast:
+            await self._fetch_forecast()
+        self._update_prices(now)
+
+        bucket = int(now_ts // SAMPLE_S)
+        do_sample = bucket != self.last_sample_bucket
+        if do_sample:
+            self.last_sample_bucket = bucket
+            self._learn_global(now, g)
+
+        for room in self.rooms.values():
+            r = room.read()
+            room.now = r
+            if do_sample:
+                self._sample_room(room, r, g, now, bucket)
+            if not room.controllable:
+                continue
+            if room.override and room.override["until"] <= now_ts:
+                room.override = None
+                room.replan = True
+                room.add_log("Override verlopen, terug naar schema", False, "info")
+            if room.replan or now_ts - room.plan_ts > STEP_S:
+                await self._plan_room(room, now, g, r)
+            await self._control_room(room, r, now_ts)
+
+        active = sum(1 for r in self.rooms.values() if r.controllable)
+        self.status = (("actief" if self.settings["active_control"] else "observeren")
+                       + (" · vakantie" if self.settings["vacation"] else "")
+                       + ("" if self.home else " · afwezig")
+                       + f" · {active} kamer(s)")
+        if now_ts - self.last_save_state > 600:
+            await self.async_save()
+
+    # ---------------------------------------------------------------- global inputs
+    def read_global(self, now: datetime) -> dict[str, Any]:
+        st = self.hass.states.get
+        g: dict[str, Any] = {}
+        w = st(self.conf.get(CONF_WEATHER)) if self.conf.get(CONF_WEATHER) else None
+        o = st(self.conf.get(CONF_OUTDOOR)) if self.conf.get(CONF_OUTDOOR) else None
+        To = _f(o.state) if o else None
+        if To is None and w is not None:
+            To = _f(w.attributes.get("temperature"))
+        g["To"] = To
+        cloud = None
+        if w is not None:
+            cloud = _f(w.attributes.get("cloud_coverage"))
+            if cloud is None:
+                cloud = CONDITION_CLOUDS.get(w.state)
+        g["cloud"] = cloud
+        lat, lon = self.hass.config.latitude, self.hass.config.longitude
+        ghi, g3 = irradiance(lat, lon, now, cloud)
+        g["ghi"] = ghi
+        g["g3"] = g3
+        pv_s = st(self.conf.get(CONF_PV)) if self.conf.get(CONF_PV) else None
+        g["pv"] = _kw(pv_s)
+        grid_s = st(self.conf.get(CONF_GRID)) if self.conf.get(CONF_GRID) else None
+        grid = _kw(grid_s)
+        if grid is not None and self.conf.get(CONF_GRID_INVERT):
+            grid = -grid
+        g["grid"] = grid
+        pr = st(self.conf.get(CONF_PRICE)) if self.conf.get(CONF_PRICE) else None
+        price = _f(pr.state) if pr else None
+        if price is not None and pr is not None:
+            unit = (pr.attributes.get("unit_of_measurement") or "").lower()
+            if "ct" in unit or "cent" in unit or price > 5:
+                price /= 100.0
+        g["price"] = price if price is not None else float(self.settings["fixed_price"])
+        g["price_live"] = price is not None
+        pres = self.conf.get(CONF_PRESENCE)
+        home = True
+        if pres:
+            ps = st(pres)
+            if ps is not None and ps.state not in BAD:
+                if pres.startswith("zone."):
+                    home = (_f(ps.state) or 0) > 0
+                else:
+                    home = ps.state in ("home", "on", "true", "Thuis", "thuis")
+        g["home"] = home
+        return g
+
+    def _presence_update(self, g: dict[str, Any]) -> None:
+        if g["home"] != self.home:
+            self.home = g["home"]
+            if not self.home:
+                self.away_since = time.time()
+            for r in self.rooms.values():
+                if r.controllable:
+                    r.replan = True
+                    r.add_log("Iedereen weg: afwezig-temperatuur" if not self.home else "Iemand thuis: terug naar schema",
+                              False, "presence")
+
+    async def _fetch_forecast(self) -> None:
+        self.forecast_ts = time.time()
+        w = self.conf.get(CONF_WEATHER)
+        if not w:
+            return
+        for ftype in ("hourly", "twice_daily", "daily"):
+            try:
+                resp = await self.hass.services.async_call(
+                    "weather", "get_forecasts", {"entity_id": w, "type": ftype},
+                    blocking=True, return_response=True,
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("forecast %s failed: %s", ftype, err)
+                continue
+            fc = ((resp or {}).get(w) or {}).get("forecast") or []
+            if fc:
+                out = []
+                for item in fc:
+                    dtv = dt_util.parse_datetime(str(item.get("datetime")))
+                    if dtv is None:
+                        continue
+                    cloud = _f(item.get("cloud_coverage"))
+                    if cloud is None:
+                        cloud = CONDITION_CLOUDS.get(item.get("condition"), 50)
+                    out.append({"ts": dtv.timestamp(), "T": _f(item.get("temperature")),
+                                "cloud": cloud, "H": _f(item.get("humidity"))})
+                out.sort(key=lambda x: x["ts"])
+                self.forecast = out
+                return
+
+    def _update_prices(self, now: datetime) -> None:
+        sens = self.conf.get(CONF_PRICE)
+        if not sens:
+            self.prices = []
+            return
+        s = self.hass.states.get(sens)
+        if s is None:
+            return
+        try:
+            raw = parse_prices(dict(s.attributes), now)
+            self.prices = normalise(raw, _f(s.state), s.attributes.get("unit_of_measurement"), now)
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("price parse failed", exc_info=True)
+            self.prices = []
+
+    def feed_in_now(self) -> float:
+        """Value of 1 kWh fed back; switches to `feed_in_price_next` from `feed_in_next_date` on."""
+        s = self.settings
+        d = str(s.get("feed_in_next_date") or "").strip()
+        if d:
+            try:
+                if dt_util.now().date() >= datetime.strptime(d, "%Y-%m-%d").date():
+                    return float(s.get("feed_in_price_next", s["feed_in_price"]))
+            except ValueError:
+                pass
+        return float(s["feed_in_price"])
+
+    def forecast_at(self, ts: float, key: str, fallback: float | None) -> float | None:
+        fc = self.forecast
+        if not fc:
+            return fallback
+        if ts <= fc[0]["ts"]:
+            return fc[0][key] if fc[0][key] is not None else fallback
+        for a, b in zip(fc, fc[1:]):
+            if a["ts"] <= ts < b["ts"]:
+                if a[key] is None or b[key] is None:
+                    return a[key] if a[key] is not None else fallback
+                w = (ts - a["ts"]) / max(1.0, b["ts"] - a["ts"])
+                return a[key] + w * (b[key] - a[key])
+        return fc[-1][key] if fc[-1][key] is not None else fallback
+
+    def build_inputs(self, now: datetime, g: dict[str, Any]) -> dict[str, Any]:
+        """Per-step forecasts shared by all rooms."""
+        t0 = now.timestamp()
+        lat, lon = self.hass.config.latitude, self.hass.config.longitude
+        To_now = g["To"] if g["To"] is not None else 10.0
+        tout, g3, ghi_l, pv_l, price, base = [], [], [], [], [], []
+        fixed = float(self.settings["fixed_price"])
+        cur_price = g["price"]
+        for k in range(HORIZON):
+            ts = t0 + k * STEP_S
+            when = dt_util.as_local(dt_util.utc_from_timestamp(ts))
+            fT = self.forecast_at(ts, "T", To_now)
+            # blend the first hours from the measured value towards the forecast
+            if k < 12 and fT is not None:
+                fc0 = self.forecast_at(t0, "T", To_now)
+                fT = fT + (To_now - (fc0 if fc0 is not None else To_now)) * (1 - k / 12)
+            tout.append(fT if fT is not None else To_now)
+            cloud = self.forecast_at(ts, "cloud", g["cloud"] if g["cloud"] is not None else 50)
+            if k == 0 and g["cloud"] is not None:
+                cloud = g["cloud"]
+            ghi, gg = irradiance(lat, lon, when, cloud)
+            g3.append(gg)
+            ghi_l.append(ghi)
+            pv_l.append(self.pv.forecast(when.hour, ghi, k * STEP_S / 3600))
+            base.append(self.pv.base_load(when.hour) if self.conf.get(CONF_GRID) else float(self.settings["base_load_kw"]))
+            if self.prices:
+                price.append(price_at(self.prices, when, cur_price if k == 0 else fixed))
+            else:
+                price.append(cur_price)
+        return {"t0": t0, "tout": tout, "g3": g3, "ghi": ghi_l, "pv": pv_l, "price": price, "base": base}
+
+    # ---------------------------------------------------------------- learning
+    def _learn_global(self, now: datetime, g: dict[str, Any]) -> None:
+        if g["pv"] is not None:
+            self.pv.learn(now.hour, g["ghi"], max(0.0, g["pv"]))
+            if g["grid"] is not None:
+                airco_kw = sum((r.now.get("pw") or 0.0) for r in self.rooms.values() if r.now)
+                self.pv.learn_base(now.hour, max(0.0, g["pv"] + g["grid"] - airco_kw))
+
+    def _sample_room(self, room: Room, r: dict[str, Any], g: dict[str, Any], now: datetime, bucket: int) -> None:
+        if r["T"] is None:
+            return
+        t = bucket * SAMPLE_S
+        s = {
+            "t": t, "T": r["T"], "H": r["H"], "To": g["To"], "g": g["g3"], "ghi": g["ghi"],
+            "sp": r["sp"] if room.airco else None, "mode": r["mode"] if room.airco else "off",
+            "act": r["act"], "cv": r["cv"], "pw": r["pw"], "win": r["win"],
+        }
+        prev = room.samples[-1] if room.samples else None
+        room.samples.append(s)
+        rated = float(room.conf.get(CONF_RATED_ELEC) or 1.0)
+        if g["To"] is not None:
+            try:
+                room.last_learn = learn_step(room.model, list(room.samples), rated)
+                if bucket % 3 == 0 and room.airco:
+                    res = offset_step(room.model, list(room.samples), rated)
+                    if res:
+                        room.last_learn["offset"] = res
+            except Exception:  # noqa: BLE001
+                _LOGGER.exception("learning failed for %s", room.name)
+        # predictions made with constant airco settings are void once someone changes them
+        if prev is not None and (prev.get("sp") != s["sp"] or prev.get("mode") != s["mode"]):
+            room.pending = [p for p in room.pending if p.get("src") != "baseline"]
+        room.pending = score_predictions(room.model, room.pending, t, r["T"])
+        target = room.target_now() if room.controllable else None
+        planned = None
+        if room.plan and room.plan.get("ok"):
+            planned = room.plan["teff"][0]
+        room.history.append([
+            int(t), r["T"], r["H"], g["To"], s["sp"], target, planned,
+            ACT_CODE.get(r["act"], 0) if r["act"] in ACT_CODE else 0, r["cv"],
+            None if g["pv"] is None else round(g["pv"], 3), round(g["price"], 4),
+            None if r["pw"] is None else round(r["pw"], 3),
+        ])
+        cutoff = t - HISTORY_DAYS * 86400
+        if room.history and room.history[0][0] < cutoff:
+            room.history = [h for h in room.history if h[0] >= cutoff]
+
+    # ---------------------------------------------------------------- planning
+    async def _plan_room(self, room: Room, now: datetime, g: dict[str, Any], r: dict[str, Any]) -> None:
+        if r["T"] is None:
+            room.plan = {"ok": False, "reason": "geen temperatuur"}
+            return
+        inputs = self.build_inputs(now, g)
+        rs = room.settings
+        gs = self.settings
+        vac_since = gs.get("vacation_since") if gs.get("vacation") else None
+        if gs.get("vacation") and vac_since is None:
+            vac_since = time.time()
+        segs = build_segments(now, HORIZON, STEP_S, rs, gs, self.home, self.away_since, vac_since, room.override)
+        n_air = max(1, sum(1 for x in self.rooms.values() if x.airco))
+        surplus = [max(0.0, p - b) / n_air for p, b in zip(inputs["pv"], inputs["base"])]
+        if self.conf.get(CONF_PV) is None:
+            surplus = [0.0] * HORIZON
+        params = room.model.params()
+        To0 = inputs["tout"][0]
+        if room.airco and r["sp"] is not None and r["mode"] in ("auto", "heat", "cool"):
+            reg = "cool" if r["mode"] == "cool" else ("heat" if r["mode"] == "heat" else
+                                                     ("heat" if r["T"] < r["sp"] + 0.5 else "cool"))
+            baseline = {"teff": room.model.offset.achieved(r["sp"], To0, reg), "mode": r["mode"]}
+        else:
+            baseline = {"teff": None, "mode": "off"}
+        fixed_boost = None
+        lk = room.locked
+        if lk and lk.get("boost") and lk.get("boost_end") and lk["boost_end"] > time.time():
+            fixed_boost = {"start": 0, "end": int(math.ceil((lk["boost_end"] - time.time()) / STEP_S)),
+                           "delta": lk["boost"]}
+        init_state = {"heating": "heat", "cooling": "cool"}.get(r["act"] or "", "idle")
+        prob = {
+            "n": HORIZON, "dt": STEP_S / 3600, "t0": inputs["t0"], "step_s": STEP_S, "T0": r["T"],
+            "tout": inputs["tout"], "g3": inputs["g3"], "surplus": surplus, "price": inputs["price"],
+            "feed_in": self.feed_in_now(), "gas_price": float(gs["gas_price"]),
+            "cv_eff": float(gs["cv_efficiency"]),
+            "segments": segs,
+            "locked": ({"key": lk["key"], "teff": lk.get("teff"), "mode": lk.get("mode"),
+                        "boost_delta": lk.get("boost") or 0.0} if lk else None),
+            "fixed_boost": fixed_boost,
+            "room_mode": rs["room_mode"], "setback_mode": rs["setback_mode"],
+            "has_airco": bool(room.airco), "has_cv": bool(room.cv),
+            "cv_strategy": rs["cv_strategy"], "cv_primary_below": float(rs["cv_primary_below"]),
+            "preheat_max_steps": int(float(rs["preheat_max"]) // 15),
+            "coast_max_steps": int(float(rs["coast_max"]) // 15),
+            "max_changes": int(rs["max_changes"]),
+            "switch_penalty": float(gs["switch_penalty"]),
+            "comfort_weight": float(gs["comfort_weight"]), "comfort_tol": float(rs["comfort_tol"]),
+            "solar_boost": bool(gs["solar_boost"]) and self.conf.get(CONF_PV) is not None,
+            "max_boost": float(gs["max_boost"]),
+            "params": params, "init_state": init_state, "init_cv": bool(r["cv"]),
+            "baseline": baseline,
+        }
+        room.planning = True
+        try:
+            plan = await self.hass.async_add_executor_job(optimise, prob)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("MPC failed for %s", room.name)
+            plan = {"ok": False, "reason": "optimalisatie mislukt"}
+        finally:
+            room.planning = False
+        plan["segments"] = segs
+        room.plan = plan
+        room.plan_inputs = inputs
+        room.plan_ts = time.time()
+        room.replan = False
+        if plan.get("ok"):
+            src = "plan" if self.settings["active_control"] else "baseline"
+            traj = plan["T"] if src == "plan" else plan["baseline_T"]
+            if src == "baseline" and baseline["teff"] is None and room.airco:
+                traj = plan["baseline_T"]
+            for h, k in (("1h", 4), ("3h", 12), ("6h", 24)):
+                if k < len(traj):
+                    room.pending.append({"ts": inputs["t0"] + k * STEP_S, "T": traj[k], "h": h, "src": src})
+            room.pending = room.pending[-80:]
+
+    # ---------------------------------------------------------------- control
+    def _due_event(self, room: Room, now_ts: float) -> dict[str, Any] | None:
+        plan = room.plan
+        if not plan or not plan.get("ok"):
+            return None
+        due = None
+        for ev in plan["events"]:
+            if ev["ts"] <= now_ts + 30:
+                due = ev
+            else:
+                break
+        return due
+
+    async def _control_room(self, room: Room, r: dict[str, Any], now_ts: float) -> None:
+        active = bool(self.settings["active_control"]) and bool(room.settings.get("control", True))
+        ev = self._due_event(room, now_ts)
+        if ev is None:
+            return
+        lk = room.locked
+        # --- manual change on the airco itself (remote / app) -> pause
+        if active and room.airco and room.last_cmd and r["available"]:
+            lc = room.last_cmd
+            if now_ts - lc.get("ts", 0) > 120:
+                sp_changed = lc.get("sp") is not None and r["sp"] is not None and abs(r["sp"] - lc["sp"]) > 0.05
+                mode_changed = lc.get("mode") is not None and r["mode"] is not None and r["mode"] != lc["mode"]
+                if (sp_changed or mode_changed) and room.manual_until < now_ts:
+                    room.manual_until = now_ts + 60 * float(self.settings["override_minutes"])
+                    room.last_cmd = {}
+                    room.add_log("Airco handmatig gewijzigd: MPC pauzeert "
+                                 f"{int(self.settings['override_minutes'])} min", False, "user")
+        if room.manual_until and room.manual_until <= now_ts:
+            room.manual_until = 0
+            room.locked = None
+            lk = None
+            room.add_log("Handmatige pauze voorbij: plan wordt weer gevolgd", False, "info")
+        paused = room.manual_until > now_ts
+
+        # --- segment transitions (the only planned moments the airco is touched)
+        ev_state = (ev["key"], bool(ev.get("boost")))
+        lk_state = (lk["key"], bool(lk.get("boost"))) if lk else None
+        if ev_state != lk_state and not paused:
+            seg = next((s for s in room.plan.get("segments", []) if s["key"] == ev["key"]), None)
+            room.locked = {
+                "key": ev["key"], "kind": ev["kind"], "teff": ev.get("base", ev["teff"]), "mode": ev["mode"],
+                "boost": ev.get("boost") or 0.0, "boost_end": ev.get("boost_end"),
+                "target": seg["target"] if seg else None, "ts": now_ts,
+            }
+            sp = room.round_sp(ev["sp"]) if ev.get("sp") is not None else None
+            room.locked["sp"] = sp
+            txt = self._describe(room, ev, sp)
+            if room.airco:
+                if active:
+                    changed = await self._airco_call(room, sp=sp, mode=ev["mode"])
+                    if changed:
+                        room.changes.append(now_ts)
+                    room.add_log(txt, True, "plan")
+                else:
+                    differs = (sp is not None and (r["sp"] is None or abs(r["sp"] - sp) > 0.05)) or \
+                              (_airco_mode(self._mode_for(room, ev["mode"])) != r["mode"])
+                    room.add_log(("Zou instellen: " if differs else "Komt overeen met huidige instelling: ") + txt,
+                                 False, "advice")
+            room.emerg_since = None
+            room.replan = True
+            lk = room.locked
+
+        # --- emergency correction with wide hysteresis
+        if lk and r["T"] is not None and not paused and room.airco and lk.get("teff") is not None:
+            await self._emergency(room, r, now_ts, active)
+
+        # --- CV (may switch freely, it does not beep)
+        if room.cv:
+            await self._control_cv(room, r, now_ts, active)
+
+    def _describe(self, room: Room, ev: dict[str, Any], sp: float | None) -> str:
+        when = dt_util.as_local(dt_util.utc_from_timestamp(ev["ts"])).strftime("%H:%M")
+        if ev["mode"] == "off" or sp is None:
+            core = "airco uit"
+        else:
+            core = f"airco {ev['mode']} {sp:.1f} °C (doel kamer {ev['teff']:.1f} °C)"
+        return f"{when} {core} — {ev['reason']}"
+
+    async def _emergency(self, room: Room, r: dict[str, Any], now_ts: float, active: bool) -> None:
+        lk = room.locked
+        rs = room.settings
+        hyst = float(rs["emergency_hyst"])
+        kind = lk.get("kind")
+        T = r["T"]
+        if kind == "occupied":
+            target = float(lk.get("target") or rs["day_temp"])
+            if room.override and room.override["until"] > now_ts:
+                target = float(room.override["target"])
+            lo, hi = target - hyst, target + hyst + 0.5
+        elif kind == "vacation":
+            target = float(self.settings["vacation_temp"])
+            lo, hi = target - hyst, float(self.settings["vacation_cool_max"]) + hyst
+        else:
+            target = float(rs["night_temp"])
+            lo, hi = target - hyst, float(rs["cool_max"]) + hyst
+        cold, hot = T < lo, T > hi
+        if cold and r["act"] == "heating":
+            cold = False  # airco is trying; the CV assist handles a lack of capacity
+        if hot and r["act"] == "cooling":
+            hot = False
+        if not (cold or hot) or r["mode"] in ("off", None) or lk.get("mode") == "off":
+            room.emerg_since = None
+            return
+        if room.emerg_since is None:
+            room.emerg_since = now_ts
+            return
+        if now_ts - room.emerg_since < 1200:
+            return
+        if now_ts - room.last_emergency < 60 * float(rs["emergency_interval"]):
+            return
+        if room.changes_24h() >= int(rs["max_changes"]) + 2:
+            return
+        corr = max(-2.0, min(2.0, (target - T) if cold else (hi - 0.5 - T)))
+        new_teff = float(lk["teff"]) + corr
+        To = r.get("To") or (self.global_now.get("To") or 10.0)
+        regime = "heat" if cold else "cool"
+        sp = room.round_sp(room.model.offset.setpoint_for(new_teff + (lk.get("boost") or 0), To, regime) + corr * 0.5)
+        if lk.get("sp") is not None and abs(sp - lk["sp"]) < 0.25:
+            sp = room.round_sp(lk["sp"] + (room.airco_step() if cold else -room.airco_step()))
+        lk["teff"] = new_teff
+        lk["sp"] = sp
+        room.last_emergency = now_ts
+        room.emerg_since = None
+        txt = (f"Correctie: kamer {T:.1f} °C is {'te koud' if cold else 'te warm'} "
+               f"(grens {lo if cold else hi:.1f} °C) → airco {sp:.1f} °C")
+        if active:
+            if await self._airco_call(room, sp=sp, mode=None):
+                room.changes.append(now_ts)
+            room.add_log(txt, True, "emergency")
+        else:
+            room.add_log("Zou corrigeren: " + txt, False, "emergency")
+        room.replan = True
+
+    async def _control_cv(self, room: Room, r: dict[str, Any], now_ts: float, active: bool) -> None:
+        rs = room.settings
+        plan_now = (room.plan or {}).get("now") or {}
+        T = r["T"]
+        want = False
+        target = room.target_now() or float(rs["day_temp"])
+        if room.override and room.override["until"] > now_ts:
+            target = float(room.override["target"])
+        elif room.locked and room.locked.get("kind") == "occupied" and room.locked.get("target"):
+            target = float(room.locked["target"])
+        mode = rs["room_mode"]
+        strat = rs["cv_strategy"]
+        if T is None or mode in ("cool", "off") or (strat == "off" and room.airco):
+            want = False
+            room.cv_assist_since = None
+        elif not room.airco or plan_now.get("cv_primary"):
+            want = T < target - 0.2 if not room.cv_on else T < target + 0.2
+        else:
+            heating_hard = r["act"] == "heating" or (r["act"] is None and (r.get("pw") or 0) > 0.3)
+            slope = 0.0
+            sm = list(room.samples)[-7:]
+            if len(sm) >= 4:
+                dt_h = (sm[-1]["t"] - sm[0]["t"]) / 3600
+                slope = (sm[-1]["T"] - sm[0]["T"]) / dt_h if dt_h > 0 else 0.0
+            struggling = heating_hard and T < target - 0.5 and slope <= 0.1
+            if struggling:
+                if room.cv_assist_since is None:
+                    room.cv_assist_since = now_ts
+            elif not room.cv_on:
+                room.cv_assist_since = None
+            delay_ok = room.cv_assist_since is not None and \
+                now_ts - room.cv_assist_since >= 60 * float(rs["cv_assist_delay"])
+            if room.cv_on:
+                want = T < target - 0.1 and mode != "cool"
+                if not want:
+                    room.cv_assist_since = None
+            else:
+                want = delay_ok
+        if want == room.cv_on:
+            return
+        room.cv_on = want
+        reason = "CV aan (bijspringen: airco haalt het niet)" if want else "CV uit"
+        if plan_now.get("cv_primary") and want:
+            reason = "CV aan (CV primair: buiten te koud voor airco)"
+        if not room.airco and want:
+            reason = "CV aan (verwarmen)"
+        if active:
+            await self._cv_call(room, want, target)
+            room.add_log(reason, True, "cv")
+        else:
+            room.add_log("Zou zetten: " + reason, False, "cv")
+
+    # ---------------------------------------------------------------- actuators
+    def _mode_for(self, room: Room, mode: str | None) -> str | None:
+        """Map our mode to the airco's own hvac mode."""
+        if mode is None:
+            return None
+        a = self.hass.states.get(room.airco) if room.airco else None
+        modes = list(a.attributes.get("hvac_modes") or []) if a else []
+        if mode == "auto":
+            for m in ("heat_cool", "auto"):
+                if m in modes:
+                    return m
+            return "heat_cool"
+        return mode
+
+    async def _airco_call(self, room: Room, sp: float | None, mode: str | None, force: bool = False) -> bool:
+        """Set airco in ONE call (one beep). Returns True if something was sent."""
+        if not room.airco:
+            return False
+        a = self.hass.states.get(room.airco)
+        if a is None or a.state in BAD:
+            room.add_log("Airco niet beschikbaar", False, "error")
+            return False
+        hmode = self._mode_for(room, mode) if mode else None
+        if mode and mode not in ("auto", "heat", "cool", "off") and not force:
+            hmode = None
+        cur_sp = _f(a.attributes.get(ATTR_TEMPERATURE))
+        need_mode = hmode is not None and a.state != hmode
+        need_sp = sp is not None and hmode != "off" and (cur_sp is None or abs(cur_sp - sp) > 0.05)
+        if not (need_mode or need_sp):
+            room.last_cmd = {"sp": cur_sp, "mode": _airco_mode(a.state), "ts": time.time()}
+            return False
+        try:
+            if hmode == "off":
+                await self.hass.services.async_call("climate", "set_hvac_mode",
+                                                    {"entity_id": room.airco, "hvac_mode": "off"}, blocking=True)
+            elif need_sp:
+                feats = int(a.attributes.get("supported_features") or 0)
+                data: dict[str, Any] = {"entity_id": room.airco}
+                if feats & 1 or not feats & 2:
+                    data[ATTR_TEMPERATURE] = sp
+                else:
+                    data["target_temp_low"] = sp - 1.0
+                    data["target_temp_high"] = sp + 1.0
+                if need_mode:
+                    data["hvac_mode"] = hmode
+                await self.hass.services.async_call("climate", "set_temperature", data, blocking=True)
+            else:
+                await self.hass.services.async_call("climate", "set_hvac_mode",
+                                                    {"entity_id": room.airco, "hvac_mode": hmode}, blocking=True)
+        except Exception as err:  # noqa: BLE001
+            room.add_log(f"Airco aansturen mislukt: {err}", False, "error")
+            return False
+        room.last_cmd = {"sp": sp if sp is not None else cur_sp,
+                         "mode": _airco_mode(hmode) if hmode else _airco_mode(a.state), "ts": time.time()}
+        return True
+
+    async def _cv_call(self, room: Room, on: bool, target: float) -> None:
+        eid = room.cv
+        if not eid:
+            return
+        try:
+            if eid.startswith("climate."):
+                s = self.hass.states.get(eid)
+                modes = list(s.attributes.get("hvac_modes") or []) if s else []
+                t = target if on else float(room.settings["cv_off_temp"])
+                data: dict[str, Any] = {"entity_id": eid, ATTR_TEMPERATURE: t}
+                if s is not None and s.state != "heat" and "heat" in modes:
+                    data["hvac_mode"] = "heat"
+                await self.hass.services.async_call("climate", "set_temperature", data, blocking=True)
+            else:
+                domain = eid.split(".")[0]
+                await self.hass.services.async_call(domain, "turn_on" if on else "turn_off",
+                                                    {"entity_id": eid}, blocking=True)
+        except Exception as err:  # noqa: BLE001
+            room.add_log(f"CV aansturen mislukt: {err}", False, "error")
+
+    # ================================================================ reporting
+    def sorted_rooms(self) -> list[Room]:
+        return sorted(self.rooms.values(), key=lambda r: (r.floor.get("level", 999), r.floor.get("name") or "", r.name))
+
+    def room_summary(self, room: Room) -> dict[str, Any]:
+        r = room.now or {}
+        plan = room.plan or {}
+        nxt = None
+        if plan.get("ok"):
+            now_ts = time.time()
+            for ev in plan["events"]:
+                if ev["ts"] > now_ts + 30:
+                    nxt = {"ts": ev["ts"], "teff": ev["teff"], "mode": ev["mode"],
+                           "sp": room.round_sp(ev["sp"]) if ev.get("sp") is not None else None,
+                           "reason": ev["reason"]}
+                    break
+        m = room.model
+        return {
+            "area_id": room.area_id,
+            "name": room.name,
+            "floor": room.floor,
+            "controllable": room.controllable,
+            "hidden": room.is_hidden(),
+            "settings": room.settings,
+            "conf": {k: v for k, v in room.conf.items()},
+            "auto": room.auto,
+            "T": r.get("T"),
+            "H": r.get("H"),
+            "airco": {
+                "entity": room.airco,
+                "mode": r.get("raw_mode"),
+                "sp": r.get("sp"),
+                "action": r.get("act"),
+                "power": r.get("pw"),
+                "available": r.get("available"),
+            } if room.airco else None,
+            "cv": {"entity": room.cv, "on": bool(r.get("cv")), "commanded": room.cv_on} if room.cv else None,
+            "target": room.target_now() if room.controllable else None,
+            "locked": room.locked,
+            "override": room.override if room.override and room.override["until"] > time.time() else None,
+            "manual_until": room.manual_until or None,
+            "now": plan.get("now"),
+            "next": nxt,
+            "pred_1h": plan["T"][4] if plan.get("ok") else None,
+            "accuracy": {k: round(v.value, 3) for k, v in m.mae.items()},
+            "samples": m.passive.count,
+            "confidence": round(m.passive.confidence(), 3),
+            "offset_samples": m.offset.count("heat") + m.offset.count("cool"),
+            "window": bool(r.get("win")),
+            "planning_ok": bool(plan.get("ok")),
+            "plan_reason": plan.get("reason"),
+        }
+
+    def findings(self, room: Room) -> list[dict[str, str]]:
+        m = room.model
+        p = m.params()
+        To = self.global_now.get("To")
+        To = 7.0 if To is None else To
+        out: list[dict[str, str]] = []
+        a = p["a"]
+        conf = m.passive.confidence()
+        n = m.passive.count
+        out.append({"title": "Warmteverlies",
+                    "text": f"Bij 10 °C verschil met buiten koelt de kamer ±{a * 10:.2f} °C/uur af "
+                            f"(tijdconstante ±{1 / a:.0f} uur). {n} leermomenten, zekerheid {conf * 100:.0f}%."})
+        sun = {"oost": p["sE"], "zuid": p["sS"], "west": p["sW"]}
+        best = max(sun, key=sun.get)
+        out.append({"title": "Zonnewarmte",
+                    "text": f"Bij volle zon ({1000} W/m²) warmt de kamer ±{sun[best]:.1f} °C/uur op door zon uit het "
+                            f"{best} (oost {sun['oost']:.1f} · zuid {sun['zuid']:.1f} · west {sun['west']:.1f})."})
+        if room.airco:
+            for reg, label in (("heat", "verwarmen"), ("cool", "koelen")):
+                cnt = m.offset.count(reg)
+                if cnt == 0 and reg == "cool":
+                    continue
+                tbl = m.offset.table(To, reg, 16, 26)
+                parts = ", ".join(f"{t['setpoint']:.0f}→{t['achieved']:.1f}" for t in tbl[::2])
+                out.append({"title": f"Airco-offset ({label})",
+                            "text": f"Ingesteld → werkelijk bij {To:.0f} °C buiten: {parts}. "
+                                    f"Gebaseerd op {cnt} stabiele periodes."})
+            out.append({"title": "Airco-capaciteit",
+                        "text": "Max. opwarmsnelheid: " + ", ".join(
+                            f"{t} °C buiten {m.capacity('heat', t):.1f} °C/u" for t in (-10, -5, 0, 7)) +
+                        f". Max. koelsnelheid bij 30 °C: {m.capacity('cool', 30):.1f} °C/u."})
+            bp = m.balance_point(float(room.settings["day_temp"]))
+            if bp is None:
+                out.append({"title": "CV-advies",
+                            "text": "Volgens het model houdt de airco de dagtemperatuur ook bij -30 °C nog vol."})
+            else:
+                out.append({"title": "CV-advies",
+                            "text": f"Onder ±{bp:.0f} °C buiten haalt de airco alleen de dagtemperatuur "
+                                    f"({room.settings['day_temp']} °C) niet meer zonder zon; "
+                                    f"daaronder springt de CV bij (als die ingesteld is)."})
+            out.append({"title": "Regelgedrag",
+                        "text": f"Airco-regeltijd ±{p['tau'] * 60:.0f} min, start verwarmen {p['db_h']:.1f} °C onder doel, "
+                                f"koelen in auto {p['db_auto']:.1f} °C boven doel."})
+        acc = m.mae
+        out.append({"title": "Voorspelnauwkeurigheid",
+                    "text": "Gemiddelde afwijking: " + ", ".join(
+                        f"{k}: {v.value:.2f} °C" + (f" (n={v.count})" if v.count else "") for k, v in acc.items())})
+        plan = room.plan or {}
+        if plan.get("ok"):
+            c, nc = plan["cost"], plan["naive_cost"]
+            saving = nc["energy"] - c["energy"] - c["gas"]
+            out.append({"title": "Komende 30 uur",
+                        "text": f"Plan: {c['kwh']:.1f} kWh airco ({c['self_kwh']:.1f} kWh eigen zonnestroom), "
+                                f"{c['gas_m3']:.2f} m³ gas, {c['changes']} instelwijzigingen, energiekosten "
+                                f"€{c['energy'] + c['gas']:.2f}. Letterlijk schema volgen: €{nc['energy']:.2f} "
+                                f"met comfortstraf {nc['comfort']:.1f} (plan: {c['comfort']:.1f})."
+                                + (f" Besparing ±€{saving:.2f}." if saving > 0.01 else "")})
+        if self.conf.get(CONF_PV):
+            out.append({"title": "Zonnepanelen",
+                        "text": f"Opbrengstmodel: {self.pv.k[12].value:.1f} kW bij 1000 W/m² rond 12:00, "
+                                f"gemiddelde afwijking {self.pv.abs_err.value:.2f} kW ({self.pv.samples} metingen)."})
+        return out
+
+    def room_detail(self, room: Room, hours: float) -> dict[str, Any]:
+        cutoff = time.time() - hours * 3600
+        hist = [h for h in room.history if h[0] >= cutoff]
+        plan = room.plan or {}
+        inputs = room.plan_inputs or {}
+        fut = None
+        if plan.get("ok") and inputs:
+            t0 = inputs["t0"]
+            fut = {
+                "t": [int(t0 + k * STEP_S) for k in range(HORIZON)],
+                "T": plan["T"],
+                "baseline": plan["baseline_T"],
+                "teff": plan["teff"],
+                "lo": [None if v < -50 else v for v in plan["lo"]],
+                "hi": [None if v > 50 else v for v in plan["hi"]],
+                "tout": [round(v, 2) for v in inputs["tout"]],
+                "pv": [round(v, 3) for v in inputs["pv"]],
+                "price": [round(v, 4) for v in inputs["price"]],
+                "elec": plan["elec"],
+                "cv": plan["cv"],
+                "events": plan["events"],
+                "cost": plan["cost"],
+                "naive": plan["naive_cost"],
+            }
+        return {
+            "area_id": room.area_id,
+            "history": hist,
+            "plan": fut,
+            "findings": self.findings(room),
+            "log": room.log[-80:][::-1],
+            "params": room.model.params(),
+            "last_learn": room.last_learn,
+        }

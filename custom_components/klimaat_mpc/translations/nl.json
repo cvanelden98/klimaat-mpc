@@ -1,0 +1,70 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Klimaat MPC",
+        "description": "Kies de algemene bronnen. Alles is optioneel en later te wijzigen. Kamers koppel je daarna via Configureren.",
+        "data": {
+          "weather_entity": "Weer (bijv. OpenWeatherMap) voor verwachting temperatuur en bewolking",
+          "outdoor_sensor": "Buitentemperatuursensor (anders uit het weer)",
+          "presence_entity": "Aanwezigheid (zone.home, persoon, groep of binary sensor)",
+          "price_sensor": "Elektriciteitsprijs (met prijsverwachting in attributen, optioneel)",
+          "pv_power_sensor": "Vermogen zonnepanelen",
+          "grid_power_sensor": "Netvermogen (positief = afname)",
+          "grid_invert": "Teken netvermogen omdraaien (positief = teruglevering)",
+          "pv_kwp": "Piekvermogen zonnepanelen (0 = zelf leren)"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Klimaat MPC is al ingesteld."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Klimaat MPC",
+        "menu_options": {
+          "global": "Algemene bronnen (weer, prijs, zon, aanwezigheid)",
+          "room_pick": "Kamer koppelen / wijzigen"
+        }
+      },
+      "global": {
+        "title": "Algemene bronnen",
+        "data": {
+          "weather_entity": "Weer (bijv. OpenWeatherMap)",
+          "outdoor_sensor": "Buitentemperatuursensor",
+          "presence_entity": "Aanwezigheid",
+          "price_sensor": "Elektriciteitsprijs",
+          "pv_power_sensor": "Vermogen zonnepanelen",
+          "grid_power_sensor": "Netvermogen (positief = afname)",
+          "grid_invert": "Teken netvermogen omdraaien",
+          "pv_kwp": "Piekvermogen zonnepanelen (0 = zelf leren)"
+        }
+      },
+      "room_pick": {
+        "title": "Kies een kamer",
+        "description": "Kamers komen uit je Home Assistant-ruimtes, gesorteerd op verdieping. ✓ = gekoppeld.",
+        "data": { "area": "Kamer" }
+      },
+      "room": {
+        "title": "Kamer: {room}",
+        "description": "Koppel de entiteiten van deze kamer. Zonder airco of CV wordt de kamer alleen uitgelezen.",
+        "data": {
+          "airco_entity": "Airco (climate)",
+          "cv_entity": "CV-thermostaat of -schakelaar",
+          "temperature_sensor": "Temperatuursensor (anders die van de airco)",
+          "humidity_sensor": "Luchtvochtigheidssensor",
+          "airco_power_sensor": "Vermogen airco (optioneel, maakt het model nauwkeuriger)",
+          "window_sensor": "Raam-/deursensor (leren pauzeert als open)",
+          "nominal_kw": "Nominaal verwarmingsvermogen airco",
+          "rated_elec_kw": "Max. elektrisch vermogen airco",
+          "remove": "Koppeling van deze kamer verwijderen"
+        }
+      }
+    },
+    "abort": {
+      "no_areas": "Maak eerst ruimtes aan in Home Assistant (Instellingen → Ruimtes)."
+    }
+  }
+}

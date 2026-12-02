@@ -1,0 +1,90 @@
+"""Constants for Klimaat MPC."""
+from __future__ import annotations
+
+DOMAIN = "klimaat_mpc"
+NAME = "Klimaat MPC"
+VERSION = "0.2.0"
+
+PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
+
+SIGNAL_UPDATE = f"{DOMAIN}_update"
+
+PANEL_URL = "klimaat-mpc"
+PANEL_STATIC = "/klimaat_mpc_static"
+PANEL_COMPONENT = "klimaat-mpc-panel"
+
+# global config (config entry data/options)
+CONF_WEATHER = "weather_entity"
+CONF_OUTDOOR = "outdoor_sensor"
+CONF_PRESENCE = "presence_entity"
+CONF_PRICE = "price_sensor"
+CONF_PV = "pv_power_sensor"
+CONF_GRID = "grid_power_sensor"
+CONF_GRID_INVERT = "grid_invert"
+CONF_PV_KWP = "pv_kwp"
+CONF_ROOMS = "rooms"
+
+# room config
+CONF_AREA = "area_id"
+CONF_AIRCO = "airco_entity"
+CONF_CV = "cv_entity"
+CONF_TEMP = "temperature_sensor"
+CONF_HUM = "humidity_sensor"
+CONF_POWER = "airco_power_sensor"
+CONF_WINDOW = "window_sensor"
+CONF_NOMINAL = "nominal_kw"
+CONF_RATED_ELEC = "rated_elec_kw"
+
+STEP_S = 900
+HORIZON = 120  # 30 h of 15 minutes
+SAMPLE_S = 300
+HISTORY_DAYS = 7
+
+DEFAULT_GLOBAL = {
+    "active_control": False,
+    "vacation": False,
+    "vacation_since": None,
+    "vacation_temp": 15.0,
+    "vacation_cool_max": 30.0,
+    "override_minutes": 60,
+    "fixed_price": 0.25,
+    "feed_in_price": 0.05,
+    # net value of feeding back from a date on (e.g. end of net metering 1-1-2027): vergoeding − terugleverkosten
+    "feed_in_price_next": 0.05,
+    "feed_in_next_date": "2027-01-01",
+    "gas_price": 1.40,
+    "cv_efficiency": 0.95,
+    "switch_penalty": 0.10,
+    "comfort_weight": 2.0,
+    "base_load_kw": 0.4,
+    "solar_boost": True,
+    "max_boost": 1.0,
+}
+
+DEFAULT_ROOM = {
+    "hidden": False,
+    "control": True,
+    "day_temp": 21.0,
+    "night_temp": 18.0,
+    "cool_max": 26.0,
+    "comfort_tol": 0.3,
+    "weekday_start": "07:00",
+    "weekday_end": "22:30",
+    "weekend_start": "08:00",
+    "weekend_end": "23:00",
+    "room_mode": "auto",
+    "setback_mode": "auto",
+    "cv_strategy": "assist",
+    "cv_primary_below": -10.0,
+    "cv_assist_delay": 30,
+    "cv_off_temp": 15.0,
+    "preheat_max": 180,
+    "coast_max": 60,
+    "max_changes": 8,
+    "emergency_hyst": 1.5,
+    "emergency_interval": 120,
+}
+
+ROOM_MODES = ["auto", "heat", "cool", "off"]
+SETBACK_MODES = ["auto", "optimal", "regime"]
+CV_STRATEGIES = ["off", "assist", "assist_primary"]

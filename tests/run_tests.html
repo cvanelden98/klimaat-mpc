@@ -1,0 +1,25 @@
+﻿<!doctype html><html><head><meta charset="utf-8"><title>pytest</title>
+<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script></head>
+<body><pre id="out">loading...</pre>
+<script>
+const FILES = ["__init__.py","rls.py","solar.py","offset.py","thermal.py","pv.py","optimizer.py","schedule.py","learner.py"];
+window.RESULT = null;
+async function main(){
+  const out = document.getElementById('out');
+  const py = await loadPyodide({stdout: s => out.textContent += s + "\n", stderr: s => out.textContent += "ERR " + s + "\n"});
+  out.textContent = "";
+  py.FS.mkdirTree('/w/custom_components/klimaat_mpc/core'); py.FS.mkdirTree('/w/tests');
+  for (const f of FILES) {
+    const t = await (await fetch('/custom_components/klimaat_mpc/core/' + f)).text();
+    py.FS.writeFile('/w/custom_components/klimaat_mpc/core/' + f, t);
+  }
+  const test = new URLSearchParams(location.search).get('t') || 'test_core.py';
+  py.FS.writeFile('/w/tests/' + test, await (await fetch('/tests/' + test)).text());
+  try {
+    await py.runPythonAsync("import sys, runpy; sys.argv=['t']; runpy.run_path('/w/tests/" + test + "', run_name='__main__')");
+    window.RESULT = 'ok';
+  } catch(e) { out.textContent += "\nEXC " + e; window.RESULT = 'fail'; }
+}
+main();
+</script></body></html>
+

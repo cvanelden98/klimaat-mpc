@@ -1,0 +1,13 @@
+{
+  "domain": "klimaat_sim",
+  "name": "Klimaat Sim (virtueel huis)",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": [],
+  "documentation": "https://github.com/",
+  "integration_type": "hub",
+  "iot_class": "calculated",
+  "requirements": [],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

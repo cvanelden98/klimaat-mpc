@@ -6,6 +6,7 @@ from typing import Any
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .entity import KlimaatEntity, controlled_rooms
@@ -22,6 +23,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
     for room in controlled_rooms(mgr):
         ents.append(RoomSwitch(mgr, room, "control", "Meeregelen", "mdi:thermostat-auto"))
         ents.append(OverrideSwitch(mgr, room))
+        if room.airco:
+            sw = RoomSwitch(mgr, room, "action_reliable", "Airco-status betrouwbaar", "mdi:check-network")
+            sw._attr_entity_category = EntityCategory.CONFIG
+            ents.append(sw)
     add(ents)
 
 

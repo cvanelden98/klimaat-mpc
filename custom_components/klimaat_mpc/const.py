@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -88,6 +88,8 @@ DEFAULT_ROOM = {
     "max_changes": 8,
     "emergency_hyst": 1.5,
     "emergency_interval": 120,
+    # does the airco report hvac_action (heating/idle) truthfully? Off = ignore it
+    "action_reliable": True,
 }
 
 ROOM_MODES = ["auto", "heat", "cool", "off"]

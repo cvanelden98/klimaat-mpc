@@ -155,8 +155,8 @@ def offset_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: f
         return None
     if any(s.get("sp") != sp or s.get("mode") != mode or s.get("cv") or s.get("win") for s in win):
         return None
-    last12 = win[-12:]
-    slope = _slope([s["t"] for s in last12], [s["T"] for s in last12])
+    # slope over the whole 90 min: an airco that cycles on/off makes the room swing ±0.4 K
+    slope = _slope([s["t"] for s in win], [s["T"] for s in win])
     if abs(slope) > 0.15:
         return None
     acts = [_act_info(s, rated_kw) for s in win[-12:]]
@@ -166,7 +166,7 @@ def offset_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: f
     if known and heat + cool < 0.25:
         return None  # free floating inside the deadband: not a controlled steady state
     To = sum(s["To"] for s in win[-6:]) / 6
-    Tm = sum(s["T"] for s in win[-6:]) / 6
+    Tm = sum(s["T"] for s in win[-12:]) / 12  # mean over an hour: averages the on/off cycling
     if heat or cool:
         regime = "heat" if heat >= cool else "cool"
     else:

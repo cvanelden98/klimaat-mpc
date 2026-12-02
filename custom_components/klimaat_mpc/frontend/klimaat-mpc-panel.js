@@ -698,6 +698,7 @@ class KlimaatMpcPanel extends HTMLElement {
         if (r.airco) {
           html += `<h4>Airco</h4>
         ${row("Gedrag nacht/afwezig", selx("setback_mode", rs.setback_mode, SETBACK_LABEL, r.area_id))}
+        ${row("Airco-status betrouwbaar", chk("room", "action_reliable", rs.action_reliable !== false, r.area_id), "Uit als de airco altijd 'verwarmt' meldt (bijv. AC Freedom/AUX). MPC leert dan alleen uit de kamertemperatuur")}
         ${row("Max. wijzigingen per dag", num("room", "max_changes", rs.max_changes, { step: 1, min: 2 }, r.area_id), "Inclusief schemawissels")}
         ${row("Tussentijdse correctie bij", num("room", "emergency_hyst", rs.emergency_hyst, { step: 0.1, unit: C }, r.area_id), "Afwijking voordat MPC één keer extra bijstelt")}
         ${row("Min. tijd tussen correcties", num("room", "emergency_interval", rs.emergency_interval, { step: 15, unit: "min" }, r.area_id))}`;

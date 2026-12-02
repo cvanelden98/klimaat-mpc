@@ -116,9 +116,9 @@ def _comfort_arrays(prob: dict[str, Any]) -> tuple[list[float], list[float], lis
                 hi[k] = seg["target"] + tol + 0.5
                 w[k] = cw
             elif seg["kind"] == "setback":
-                lo[k] = seg["low"] - 0.5
+                lo[k] = seg["low"]  # night/away temperature is a hard minimum
                 hi[k] = seg["high"] + 0.5
-                w[k] = cw * 0.3
+                w[k] = cw  # going below the minimum counts as much as missing the day temperature
             else:
                 lo[k] = seg["low"] - 0.5
                 hi[k] = seg["high"] + 1.0

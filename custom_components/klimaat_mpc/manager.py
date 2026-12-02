@@ -951,7 +951,8 @@ class KlimaatManager:
             lo, hi = target - hyst, float(self.settings["vacation_cool_max"]) + hyst
         else:
             target = float(rs["night_temp"])
-            lo, hi = target - hyst, float(rs["cool_max"]) + hyst
+            # the night/away temperature is a minimum: correct soon after it is crossed
+            lo, hi = target - min(hyst, 0.3), float(rs["cool_max"]) + hyst
         cold, hot = T < lo, T > hi
         if cold and r["act"] == "heating":
             cold = False  # airco is trying; the CV assist handles a lack of capacity

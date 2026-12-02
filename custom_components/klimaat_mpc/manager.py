@@ -1246,20 +1246,24 @@ class KlimaatManager:
             if hmode == "off":
                 await self.hass.services.async_call("climate", "set_hvac_mode",
                                                     {"entity_id": room.airco, "hvac_mode": "off"}, blocking=True)
-            elif need_sp:
-                feats = int(a.attributes.get("supported_features") or 0)
-                data: dict[str, Any] = {"entity_id": room.airco}
-                if feats & 1 or not feats & 2:
-                    data[ATTR_TEMPERATURE] = sp
-                else:
-                    data["target_temp_low"] = sp - 1.0
-                    data["target_temp_high"] = sp + 1.0
-                if need_mode:
-                    data["hvac_mode"] = hmode
-                await self.hass.services.async_call("climate", "set_temperature", data, blocking=True)
             else:
-                await self.hass.services.async_call("climate", "set_hvac_mode",
-                                                    {"entity_id": room.airco, "hvac_mode": hmode}, blocking=True)
+                # mode and temperature as two separate calls: some cloud integrations (AC Freedom /
+                # AUX) mishandle hvac_mode inside set_temperature and switch the unit off
+                if need_mode:
+                    await self.hass.services.async_call("climate", "set_hvac_mode",
+                                                        {"entity_id": room.airco, "hvac_mode": hmode},
+                                                        blocking=True)
+                if need_sp:
+                    if need_mode:
+                        await asyncio.sleep(2)
+                    feats = int(a.attributes.get("supported_features") or 0)
+                    data: dict[str, Any] = {"entity_id": room.airco}
+                    if feats & 1 or not feats & 2:
+                        data[ATTR_TEMPERATURE] = sp
+                    else:
+                        data["target_temp_low"] = sp - 1.0
+                        data["target_temp_high"] = sp + 1.0
+                    await self.hass.services.async_call("climate", "set_temperature", data, blocking=True)
         except Exception as err:  # noqa: BLE001
             room.add_log(f"Airco aansturen mislukt: {err}", False, "error")
             return False

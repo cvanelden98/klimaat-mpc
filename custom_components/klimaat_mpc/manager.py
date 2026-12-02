@@ -124,6 +124,7 @@ class Room:
         self.manual_until = 0.0
         self.emerg_since: float | None = None
         self.switch_since: float | None = None
+        self.synced = False  # airco compared with the restored lock after a (re)start
         self.last_emergency = 0.0
         self.cv_on = False
         self.cv_assist_since: float | None = None
@@ -1003,6 +1004,19 @@ class KlimaatManager:
             room.add_log("Handmatige pauze voorbij: plan wordt weer gevolgd", False, "info")
             await self._reset_fan(room)
         paused = room.manual_until > now_ts
+
+        # --- after a restart: the restored lock may not match the airco (changed while HA was down,
+        # or a command that never arrived). Re-apply once instead of waiting for the next segment.
+        if active and not room.synced and room.airco and r["available"] and lk and not paused:
+            room.synced = True
+            lsp, lmode = lk.get("sp"), lk.get("mode")
+            if lmode not in (None, "off") and (
+                    r["mode"] != _airco_mode(self._mode_for(room, lmode))
+                    or (lsp is not None and (r["sp"] is None or abs(r["sp"] - lsp) > 0.05))):
+                room.add_log("Airco wijkt na herstart af van het plan: opnieuw instellen", False, "info")
+                room.locked = lk = None
+        elif r["available"]:
+            room.synced = True
 
         # --- segment transitions (the only planned moments the airco is touched)
         ev_state = (ev["key"], bool(ev.get("boost")))

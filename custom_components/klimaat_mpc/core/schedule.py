@@ -46,8 +46,13 @@ def build_segments(
     away_since: float,
     vacation_since: float | None,
     override: dict[str, Any] | None,
+    vacation_until: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Return reference segments (index based, relative to now)."""
+    """Return reference segments (index based, relative to now).
+
+    With `vacation_until` inside the horizon the vacation segment ends there and the normal
+    schedule follows (as if home), so the planner can pre-heat/pre-cool for the home-coming.
+    """
     t0 = now.timestamp()
     horizon_s = n * step_s
 
@@ -70,14 +75,21 @@ def build_segments(
         d.update(extra)
         return d
 
-    if vacation_since is not None:
-        vt = float(gs.get("vacation_temp", 15.0))
-        vc = float(gs.get("vacation_cool_max", 30.0))
-        return [{"key": f"vac:{int(vacation_since)}", "kind": "vacation", "start": 0, "end": n,
-                 "target": vt, "low": vt, "high": vc, "day": vt, "label": "vakantie"}]
-
     segs: list[dict[str, Any]] = []
     sched_from = 0
+    if vacation_since is not None:
+        vt = float(gs.get("vacation_temp", 15.0))
+        # no cooling during vacation unless explicitly enabled (99 = never)
+        vc = float(gs.get("vacation_cool_max", 30.0)) if gs.get("vacation_cool") else 99.0
+        end = n if not vacation_until else min(n, max(0, idx(vacation_until)))
+        if end > 0:
+            segs.append({"key": f"vac:{int(vacation_since)}", "kind": "vacation", "start": 0, "end": end,
+                         "target": vt, "low": vt, "high": vc, "day": vt, "label": "vakantie"})
+        if end >= n:
+            return segs
+        sched_from = end
+        home = True  # coming back: plan the normal schedule from the return moment
+        override = None
     if override and override.get("until", 0) > t0:
         end = min(n, max(1, idx(override["until"])))
         segs.append(occ(f"ovr:{int(override['start'])}", 0, end, float(override["target"]),

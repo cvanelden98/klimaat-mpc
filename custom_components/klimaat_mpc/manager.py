@@ -217,7 +217,7 @@ class Room:
         return not (self.airco or self.cv)
 
     def target_now(self) -> float | None:
-        if self.mgr.settings.get("vacation"):
+        if self.mgr.vacation_active() and (self.locked or {}).get("kind") in (None, "vacation"):
             return float(self.mgr.settings["vacation_temp"])
         if self.override and self.override["until"] > time.time():
             return float(self.override["target"])
@@ -436,8 +436,13 @@ class KlimaatManager:
             raise ValueError(f"onbekende instelling {key}")
         old = self.settings.get(key)
         self.settings[key] = value
+        if key == "vacation_until" and value and self.vacation_until_ts() is None:
+            self.settings[key] = old
+            raise ValueError("ongeldige datum/tijd")
         if key == "vacation":
             self.settings["vacation_since"] = time.time() if value else None
+            if not value:
+                self.settings["vacation_until"] = ""
             for r in self.rooms.values():
                 r.replan = True
         if key == "active_control" and value and not old:
@@ -539,6 +544,17 @@ class KlimaatManager:
         g = self.read_global(now)
         self.global_now = g
         self._presence_update(g)
+        if self.settings.get("vacation") and not self.vacation_active(now_ts):
+            # return date reached: vacation ends by itself
+            self.settings["vacation"] = False
+            self.settings["vacation_since"] = None
+            self.settings["vacation_until"] = ""
+            for r in self.rooms.values():
+                r.replan = True
+                if r.controllable:
+                    r.add_log("Vakantie voorbij: terug naar schema", False, "mode")
+            self.save_settings_soon()
+            async_dispatcher_send(self.hass, SIGNAL_UPDATE)
         if now_ts - self.forecast_ts > 1800 or not self.forecast:
             await self._fetch_forecast()
         self._update_prices(now)
@@ -675,6 +691,25 @@ class KlimaatManager:
             _LOGGER.debug("price parse failed", exc_info=True)
             self.prices = []
 
+    def vacation_until_ts(self) -> float | None:
+        """End of the vacation (local "YYYY-MM-DDTHH:MM" or a date) as a timestamp, None = open end."""
+        v = str(self.settings.get("vacation_until") or "").strip()
+        if not v:
+            return None
+        for fmt in ("%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d"):
+            try:
+                d = datetime.strptime(v, fmt)
+            except ValueError:
+                continue
+            return d.replace(tzinfo=dt_util.get_default_time_zone()).timestamp()
+        return None
+
+    def vacation_active(self, ts: float | None = None) -> bool:
+        if not self.settings.get("vacation"):
+            return False
+        until = self.vacation_until_ts()
+        return until is None or (ts if ts is not None else time.time()) < until
+
     def feed_in_now(self) -> float:
         """Value of 1 kWh fed back; switches to `feed_in_price_next` from `feed_in_next_date` on."""
         s = self.settings
@@ -790,7 +825,8 @@ class KlimaatManager:
         vac_since = gs.get("vacation_since") if gs.get("vacation") else None
         if gs.get("vacation") and vac_since is None:
             vac_since = time.time()
-        segs = build_segments(now, HORIZON, STEP_S, rs, gs, self.home, self.away_since, vac_since, room.override)
+        segs = build_segments(now, HORIZON, STEP_S, rs, gs, self.home, self.away_since, vac_since, room.override,
+                              self.vacation_until_ts() if vac_since is not None else None)
         n_air = max(1, sum(1 for x in self.rooms.values() if x.airco))
         surplus = [max(0.0, p - b) / n_air for p, b in zip(inputs["pv"], inputs["base"])]
         if self.conf.get(CONF_PV) is None:
@@ -948,7 +984,8 @@ class KlimaatManager:
             lo, hi = target - hyst, target + hyst + 0.5
         elif kind == "vacation":
             target = float(self.settings["vacation_temp"])
-            lo, hi = target - hyst, float(self.settings["vacation_cool_max"]) + hyst
+            vmax = float(self.settings["vacation_cool_max"]) if self.settings.get("vacation_cool") else 99.0
+            lo, hi = target - hyst, vmax + hyst
         else:
             target = float(rs["night_temp"])
             # the night/away temperature is a minimum: correct soon after it is crossed
@@ -1233,6 +1270,24 @@ class KlimaatManager:
             out.append({"title": "Zonnepanelen",
                         "text": f"Opbrengstmodel: {self.pv.k[12].value:.1f} kW bij 1000 W/m² rond 12:00, "
                                 f"gemiddelde afwijking {self.pv.abs_err.value:.2f} kW ({self.pv.samples} metingen)."})
+        return out
+
+    def forecast_detail(self) -> dict[str, Any]:
+        """Outdoor / PV / price: last 24 h measured + what the planner expects (for the dashboard tiles)."""
+        room = next((r for r in self.sorted_rooms() if r.plan_inputs), None)
+        src = next((r for r in self.sorted_rooms() if r.history), None)
+        cutoff = time.time() - 24 * 3600
+        hist = [[h[0], h[3], h[9], h[10]] for h in (src.history if src else []) if h[0] >= cutoff]
+        out: dict[str, Any] = {"history": hist, "plan": None,
+                               "weather": [[f["ts"], f["T"], f["cloud"]] for f in self.forecast]}
+        if room:
+            inp = room.plan_inputs
+            out["plan"] = {
+                "t": [int(inp["t0"] + k * STEP_S) for k in range(HORIZON)],
+                "tout": [round(v, 2) for v in inp["tout"]],
+                "pv": [round(v, 3) for v in inp["pv"]],
+                "price": [round(v, 4) for v in inp["price"]],
+            }
         return out
 
     def room_detail(self, room: Room, hours: float) -> dict[str, Any]:

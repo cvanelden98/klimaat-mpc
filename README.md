@@ -28,7 +28,14 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
   (gemeten, doelen, airco-instelling, buiten, voorspelling plan + voorspelling bij huidige
   instelling, comfortband, zon, verbruik, prijs, vochtigheid), plan, bevindingen, logboek en alle
   instellingen, plus een tab *Uitleg*. Kamers staan onder hun verdieping; kamers zonder airco/CV
-  zijn standaard verborgen.
+  zijn standaard verborgen. Grafieken: slepen = schuiven, scrollen/knijpen = zoomen, dubbelklik =
+  terug; 24 u / 48 u / 7 dagen en terugbladeren door de opgeslagen geschiedenis. Tik op de tegels
+  Buiten / Zon / Stroomprijs voor de verwachting.
+- **Vakantie met thuiskomst**: vul in wanneer je terug bent; de MPC zorgt dat het huis dan op
+  temperatuur is (en koelt niet voor als het buiten vanzelf koeler wordt) en zet vakantie daarna zelf
+  uit. Tijdens vakantie wordt standaard niet gekoeld.
+- **Kamer die alleen koelt** (bijv. slaapkamer): het schema is dan de comfortperiode (mag over
+  middernacht, bijv. 22:30–07:00); daarbuiten, afwezig of op vakantie mag het warm worden.
 
 ## Installatie (HACS)
 

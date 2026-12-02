@@ -175,6 +175,22 @@ def run() -> None:
     sb_ev = [e for e in res_c["events"] if e["key"].startswith("sb:") and e["sp"] is not None]
     print("cool room setback events:", [(e["key"], e["teff"], e["mode"]) for e in sb_ev])
     assert all(e["teff"] >= 21.5 and e["mode"] == "cool" for e in sb_ev), "cool room cools to night temp"
+
+    # vacation with a return date: vacation segment, then the normal schedule; warm up in time
+    ret = now + timedelta(hours=10)  # 04:00 + 10 h = 14:00, inside the day period
+    vgs = {"vacation_temp": 15.0}
+    segs_v = build_segments(now, n, 900, rs, vgs, False, 0, now.timestamp() - 86400, None, ret.timestamp())
+    print("vacation segments:", [(s["key"].split(":")[0], s["kind"], s["start"], s["end"]) for s in segs_v])
+    assert segs_v[0]["kind"] == "vacation" and segs_v[0]["end"] == 40 and segs_v[1]["kind"] == "occupied"
+    res_v = optimise(dict(prob, segments=segs_v, T0=15.5))
+    pre = [e for e in res_v["events"] if e["idx"] < 40 and e["teff"] is not None and e["teff"] >= 20]
+    print("vacation home-coming:", [(e["idx"], e["teff"], e["mode"], e["reason"]) for e in res_v["events"]])
+    assert pre, "no pre-heat before returning from vacation"
+    # summer vacation: never cool (unless enabled)
+    hot = dict(prob, tout=[30.0] * n, T0=27.0, segments=build_segments(now, n, 900, rs, vgs, False, 0, now.timestamp(), None))
+    res_h = optimise(hot)
+    print("summer vacation events:", [(e["idx"], e["teff"], e["mode"]) for e in res_h["events"]])
+    assert all(e["mode"] != "cool" and e["mode"] != "auto" for e in res_h["events"]), "cools during vacation"
     print("ALL CHECKS PASSED")
 
 

@@ -28,6 +28,10 @@ class KlimaatMpcPanel extends HTMLElement {
     this._room = null;
     this._hours = 48;
     this._offset = 0; // hours looked back from now (0 = live incl. forecast)
+    this._view = null; // {t0,t1} after dragging/zooming a chart (shared by all charts)
+    this._drag = 0; // number of charts with an active pointer (no full re-render meanwhile)
+    this._fc = null; // forecast popup data
+    this._fcOpen = null; // "out" | "pv" | "price"
     this._detail = null;
     this._detailTs = 0;
     this._showHidden = false;
@@ -77,7 +81,7 @@ class KlimaatMpcPanel extends HTMLElement {
         if (r) this._room = r.area_id;
       }
       if (this._tab === "analysis" && Date.now() - this._detailTs > 60000) this._loadDetail();
-      if (!this._editing) this._render();
+      if (!this._editing && !this._drag) this._render();
     }, { type: `${DOMAIN}/subscribe` });
     this._unsub.catch((err) => { this._error = err.message || String(err); this._render(); });
   }
@@ -87,7 +91,7 @@ class KlimaatMpcPanel extends HTMLElement {
     try {
       this._detail = await this._hass.callWS({ type: `${DOMAIN}/detail`, area_id: this._room, hours: 168 });
       this._detailTs = Date.now();
-      if (!this._editing) this._render();
+      if (!this._editing && !this._drag) this._render();
     } catch (err) {
       this._error = err.message || String(err);
       this._render();
@@ -146,10 +150,14 @@ class KlimaatMpcPanel extends HTMLElement {
       this._setRoom(room, "room_mode", el.dataset.v);
       this._render();
     } else if (a === "hours") {
-      this._hours = Number(el.dataset.h); this._offset = 0; this._render();
+      this._hours = Number(el.dataset.h); this._offset = 0; this._view = null; this._render();
     } else if (a === "nav") {
+      if (this._view) { this._view = null; this._render(); return; }
       const step = el.dataset.dir === "now" ? -Infinity : Number(el.dataset.dir) * this._hours;
       this._offset = Math.max(0, Math.min(168 - this._hours, this._offset + step));
+      this._render();
+    } else if (a === "fc") {
+      this._fcOpen = this._fcOpen === el.dataset.k ? null : el.dataset.k;
       this._render();
     } else if (a === "show-hidden") {
       this._showHidden = !this._showHidden; this._render();
@@ -256,8 +264,12 @@ class KlimaatMpcPanel extends HTMLElement {
       <div class="hero-row">
         <button class="switch-row" data-act="toggle-global" data-key="vacation">
           <span class="sw ${s.vacation ? "on" : ""}"><span></span></span>
-          <span><b>Vakantiemodus</b><small>${s.vacation ? `Aan — alle kamers op ${fmt(s.vacation_temp, 1, "°")} (koelen pas boven ${fmt(s.vacation_cool_max, 0, "°")})` : "Uit — tik om alle kamers zuinig te laten wachten"}</small></span>
+          <span><b>Vakantiemodus</b><small>${s.vacation
+            ? `Aan — minimaal ${fmt(s.vacation_temp, 1, "°")}, ${s.vacation_cool ? `koelen pas boven ${fmt(s.vacation_cool_max, 0, "°")}` : "niet koelen"}${s.vacation_until ? ` · tot ${dayhhmm(Date.parse(s.vacation_until) / 1000)}` : ""}`
+            : "Uit — tik om alle kamers zuinig te laten wachten"}</small></span>
         </button>
+        <label class="vac-until" title="Vul in wanneer jullie thuiskomen: MPC zorgt dat het huis dan weer op temperatuur is en zet vakantie daarna zelf uit">
+          <span>Thuis op</span><input type="datetime-local" data-scope="global" data-key="vacation_until" value="${esc(s.vacation_until || "")}"></label>
         <span class="status-pill">${esc(d.status)}</span>
       </div>
     </div>`;
@@ -278,17 +290,89 @@ class KlimaatMpcPanel extends HTMLElement {
   }
 
   _tiles(d) {
-    const tile = (icon, label, value, sub, tip) => `<div class="tile" title="${esc(tip)}"><div class="ti">${icon}</div>
-      <div><div class="tl">${label}</div><div class="tv">${value}</div><div class="ts">${sub}</div></div></div>`;
+    const tile = (icon, label, value, sub, tip, fc) => {
+      const inner = `<div class="ti">${icon}</div><div><div class="tl">${label}</div><div class="tv">${value}</div><div class="ts">${sub}</div>${fc ? `<div class="more">${this._fcOpen === fc ? "verberg verwachting ▴" : "bekijk verwachting ▾"}</div>` : ""}</div>`;
+      return fc
+        ? `<button class="tile click ${this._fcOpen === fc ? "sel" : ""}" title="${esc(tip)}" data-act="fc" data-k="${fc}">${inner}</button>`
+        : `<div class="tile" title="${esc(tip)}">${inner}</div>`;
+    };
     const pv = d.has.pv
-      ? tile("☀️", "Zonnepanelen", fmt(d.pv_now, 2, " kW"), `verwacht 24 u: ${fmt(d.pv_forecast_24h, 1, " kWh")}`, "Opgewekt vermogen nu en verwachte opbrengst op basis van de weersverwachting")
+      ? tile("☀️", "Zonnepanelen", fmt(d.pv_now, 2, " kW"), `verwacht 24 u: ${fmt(d.pv_forecast_24h, 1, " kWh")}`, "Opgewekt vermogen nu en verwachte opbrengst op basis van de weersverwachting", "pv")
       : tile("☀️", "Zonnestraling", fmt(d.ghi, 0, " W/m²"), "berekend uit weer", "Geschatte zonnestraling: bepaalt hoeveel de zon je kamers opwarmt");
     return `<div class="tiles">
-      ${tile("🌡", "Buiten", fmt(d.outdoor, 1, " °C"), d.has.forecast ? `verwachting: ${d.has.forecast} uur` : "geen weerverwachting", "Buitentemperatuur; de verwachting wordt gebruikt om vooruit te plannen")}
+      ${tile("🌡", "Buiten", fmt(d.outdoor, 1, " °C"), d.has.forecast ? `verwachting: ${d.has.forecast} uur` : "geen weerverwachting", "Buitentemperatuur; de verwachting wordt gebruikt om vooruit te plannen", "out")}
       ${pv}
-      ${tile("€", "Stroomprijs", fmt(d.price_now, 3, ""), d.price_live ? (d.has.price_forecast ? "per kWh · verwachting ✓" : "per kWh · geen verwachting") : "per kWh · vaste prijs", "Met een prijsverwachting verschuift MPC verwarmen/koelen naar goedkope uren")}
+      ${tile("€", "Stroomprijs", fmt(d.price_now, 3, ""), d.price_live ? (d.has.price_forecast ? "per kWh · verwachting ✓" : "per kWh · geen verwachting") : "per kWh · vaste prijs", "Met een prijsverwachting verschuift MPC verwarmen/koelen naar goedkope uren", "price")}
       ${tile(d.home ? "🏠" : "🚶", "Aanwezigheid", d.home ? "Thuis" : "Afwezig", d.home ? "schema wordt gevolgd" : "nacht-/afwezigtemperatuur", "Bepaald door de aanwezigheidssensor (optioneel)")}
-    </div>`;
+    </div>${this._forecastCard(d)}`;
+  }
+
+  async _loadForecast() {
+    try {
+      this._fc = await this._hass.callWS({ type: `${DOMAIN}/forecast` });
+      this._fcTs = Date.now();
+      if (!this._editing && !this._drag) this._render();
+    } catch (err) { this._error = err.message || String(err); this._render(); }
+  }
+
+  _forecastCard(d) {
+    const k = this._fcOpen;
+    this._fcCharts = {};
+    if (!k) return "";
+    if (!this._fc || Date.now() - (this._fcTs || 0) > 300000) { if (!this._fcLoading) { this._fcLoading = true; this._loadForecast().finally(() => { this._fcLoading = false; }); } }
+    const f = this._fc;
+    const title = { out: "🌡 Buitentemperatuur", pv: "☀️ Zonnepanelen", price: "€ Stroomprijs" }[k];
+    if (!f) return `<div class="card fc-card"><div class="fc-head"><h3>${title}</h3></div><div class="loading"><div class="spinner"></div>Verwachting laden…</div></div>`;
+    const now = Date.now() / 1000;
+    const h = f.history || [], p = f.plan;
+    const col = (i) => h.filter((r) => r[i] != null).map((r) => [r[0], r[i]]);
+    const fut = (key) => (p ? p.t.map((t, i) => [t, p[key][i]]) : []);
+    let series, sum = [], unit, dec;
+    const nxt = (pts, hrs) => pts.filter((q) => q[0] >= now && q[0] < now + hrs * 3600);
+    if (k === "out") {
+      unit = "°C"; dec = 1;
+      const wx = (f.weather || []).filter((w) => w[1] != null && w[0] >= now - 3600).map((w) => [w[0], w[1]]);
+      series = [
+        { name: "Gemeten", color: COLORS.out, width: 1.8, pts: col(1), unit },
+        { name: "Verwachting (gebruikt door MPC)", color: COLORS.out, width: 1.8, dash: "6 4", pts: fut("tout"), unit },
+        { name: "Weerbericht", color: COLORS.base, width: 1.2, dash: "2 4", pts: wx, unit },
+      ];
+      const n24 = nxt(fut("tout").concat(wx), 24).map((q) => q[1]);
+      if (n24.length) sum = [["Laagste komende 24 u", fmt(Math.min(...n24), 1, " °C")], ["Hoogste komende 24 u", fmt(Math.max(...n24), 1, " °C")]];
+      const coldest = nxt(fut("tout"), 30).reduce((a, q) => (!a || q[1] < a[1] ? q : a), null);
+      if (coldest) sum.push(["Koudst om", dayhhmm(coldest[0])]);
+    } else if (k === "pv") {
+      unit = "kW"; dec = 2;
+      series = [
+        { name: "Gemeten", color: COLORS.pv, width: 1.8, pts: col(2), unit },
+        { name: "Verwachting", color: COLORS.pv, width: 1.8, dash: "6 4", pts: fut("pv"), unit },
+      ];
+      const midnight = new Date(); midnight.setHours(24, 0, 0, 0);
+      const m = midnight.getTime() / 1000;
+      const kwh = (a, b) => fut("pv").filter((q) => q[0] >= a && q[0] < b).reduce((s, q) => s + q[1] * 0.25, 0);
+      sum = [["Rest van vandaag", fmt(kwh(now, m), 1, " kWh")], ["Morgen (deels)", fmt(kwh(m, m + 86400), 1, " kWh")]];
+      const peak = fut("pv").reduce((a, q) => (!a || q[1] > a[1] ? q : a), null);
+      if (peak && peak[1] > 0.05) sum.push(["Piek", `${fmt(peak[1], 2, " kW")} om ${dayhhmm(peak[0])}`]);
+    } else {
+      unit = "€/kWh"; dec = 3;
+      series = [
+        { name: "Afgelopen", color: COLORS.price, width: 1.6, step: true, pts: col(3), unit },
+        { name: "Verwachting", color: COLORS.price, width: 1.6, step: true, dash: "6 4", pts: fut("price"), unit },
+      ];
+      const fp = fut("price");
+      if (fp.length) {
+        const lo = fp.reduce((a, q) => (q[1] < a[1] ? q : a)), hi = fp.reduce((a, q) => (q[1] > a[1] ? q : a));
+        sum = lo[1] === hi[1] ? [["Prijs", `€ ${fmt(lo[1], 3)} (vast, geen verwachting)`]]
+          : [["Goedkoopst", `€ ${fmt(lo[1], 3)} om ${dayhhmm(lo[0])}`], ["Duurst", `€ ${fmt(hi[1], 3)} om ${dayhhmm(hi[0])}`]];
+      }
+    }
+    series = series.filter((s) => s.pts.length);
+    const all = series.flatMap((s) => s.pts.map((q) => q[0]));
+    const c = { series, t0: all.length ? Math.min(...all) : now - 3600, t1: all.length ? Math.max(...all) : now, height: 200, ticks: 4 };
+    this._fcCharts["fc-" + k] = c;
+    return `<div class="card fc-card"><div class="fc-head"><h3>${title}</h3><button class="link" data-act="fc" data-k="${k}">sluiten ✕</button></div>
+      <div class="fc-sum">${sum.map(([a, b]) => `<span>${a}: <b>${b}</b></span>`).join("")}</div>
+      <div class="chart" data-chart="fc-${k}"></div>${this._legend(c)}</div>`;
   }
 
   _overview(d) {
@@ -376,7 +460,9 @@ class KlimaatMpcPanel extends HTMLElement {
         <div class="seg small" role="group" title="Wat mag deze kamer: automatisch verwarmen én koelen, alleen verwarmen, alleen koelen of uit">
           ${MODE_SHORT.map(([k, l, ic]) => `<button class="${s.room_mode === k ? "sel" : ""}" data-act="room-mode" data-room="${r.area_id}" data-v="${k}">${ic} ${l}</button>`).join("")}
         </div>
-        <div class="steppers">${step("day_temp", "Dag", "Gewenste temperatuur overdag (volgens schema)")}${step("night_temp", "Nacht/weg", "Temperatuur 's nachts en als niemand thuis is")}</div>
+        <div class="steppers">${s.room_mode === "cool"
+          ? step("day_temp", "Koelen tot", `Koelgrens in de comfortperiode (${s.weekday_start}–${s.weekday_end})`) + step("cool_max", "Anders max", "Buiten de comfortperiode, afwezig of op vakantie mag het warm worden tot hier")
+          : step("day_temp", "Dag", "Gewenste temperatuur overdag (volgens schema)") + step("night_temp", "Nacht/weg", "Temperatuur 's nachts en als niemand thuis is")}</div>
       </div>
       <div class="rt foot">
         <div class="learn" title="Hoe zeker het model is over deze kamer. Groeit vanzelf als de airco een tijdje uit/stand-by staat (bijv. 's nachts).">
@@ -400,13 +486,17 @@ class KlimaatMpcPanel extends HTMLElement {
     this._charts = this._buildCharts(det, room);
     const w = this._charts.win;
     const first = det.history && det.history.length ? det.history[0][0] : null;
-    const canBack = this._offset + this._hours < 168 && first != null && first < w.start - 1800;
+    const canBack = !this._view && this._offset + this._hours < 168 && first != null && first < w.start - 1800;
     const fmtD = (t) => new Date(t * 1000).toLocaleString("nl-NL", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    const label = this._view ? `Ingezoomd: ${fmtD(this._view.t0)} – ${fmtD(this._view.t1)}`
+      : this._offset ? `${fmtD(w.start)} – ${fmtD(w.end)}`
+      : `Afgelopen ${this._hours === 168 ? "7 dagen" : this._hours + " uur"} + komende 30 uur`;
     html += `<div class="card navbar">
       <button class="navb" data-act="nav" data-dir="1" ${canBack ? "" : "disabled"}>◀ Eerder</button>
-      <div class="navlbl"><b>${this._offset ? `${fmtD(w.start)} – ${fmtD(w.end)}` : `Afgelopen ${this._hours === 168 ? "7 dagen" : this._hours + " uur"} + komende 30 uur`}</b>
-        <small>${first == null ? "Nog geen geschiedenis opgeslagen." : `Geschiedenis beschikbaar vanaf ${fmtD(first)} (max. 7 dagen).`}</small></div>
-      ${this._offset ? `<button class="navb" data-act="nav" data-dir="-1">Later ▶</button><button class="navb" data-act="nav" data-dir="now">Nu</button>` : `<button class="navb" disabled>Later ▶</button>`}
+      <div class="navlbl"><b>${label}</b>
+        <small>${first == null ? "Nog geen geschiedenis opgeslagen." : `Geschiedenis vanaf ${fmtD(first)} (max. 7 dagen) · sleep om te schuiven, scroll of knijp om te zoomen, dubbelklik = terug`}</small></div>
+      ${this._view ? `<button class="navb" data-act="nav" data-dir="now">Zoom terug</button>`
+        : this._offset ? `<button class="navb" data-act="nav" data-dir="-1">Later ▶</button><button class="navb" data-act="nav" data-dir="now">Nu</button>` : `<button class="navb" disabled>Later ▶</button>`}
     </div>`;
     const p = det.plan;
     if (p) {
@@ -419,8 +509,9 @@ class KlimaatMpcPanel extends HTMLElement {
       </div>`;
     }
     html += `<div class="card"><h3>Temperatuur & voorspelling</h3>
-      <p class="explain">${this._offset ? "Je kijkt terug: dit is wat er gemeten is (kamer, doel, airco-instelling en buiten)." : "Links van de stippellijn “nu” zie je wat er gebeurd is, rechts wat het model verwacht. Het groene vlak is waar de temperatuur hoort te liggen. Oranje stippel = verwachting met het plan van MPC, paars = als je niets verandert."}</p>
-      <div class="chart" data-chart="temp"></div>${this._legend(this._charts.temp)}</div>`;
+      <p class="explain">${this._offset ? "Je kijkt terug: dit is wat er gemeten is (kamer, doel en airco-instelling)." : "Links van de stippellijn “nu” zie je wat er gebeurd is, rechts wat het model verwacht. Het groene vlak is waar de temperatuur hoort te liggen. Oranje stippel = verwachting met het plan van MPC, paars = als je niets verandert."}</p>
+      <div class="chart" data-chart="temp"></div>${this._legend(this._charts.temp)}
+      <div class="subchart"><span class="sublbl">Buiten °C</span><div class="chart thin" data-chart="out"></div></div></div>`;
     html += `<div class="card"><h3>Zon, verbruik & prijs</h3>
       <p class="explain">MPC probeert te verwarmen/koelen als de zon schijnt of stroom goedkoop is. Stippellijnen zijn verwachtingen.</p>
       <div class="chart" data-chart="energy"></div>${this._legend(this._charts.energy)}</div>`;
@@ -459,7 +550,8 @@ class KlimaatMpcPanel extends HTMLElement {
     temp.push({ name: "Kamer", color: COLORS.T, width: 2.4, pts: col(1), unit: "°C" });
     temp.push({ name: "Doel", color: COLORS.target, width: 1.6, step: true, pts: col(5), unit: "°C" });
     temp.push({ name: "Airco-instelling", color: COLORS.sp, width: 1.4, step: true, pts: col(4), unit: "°C" });
-    temp.push({ name: "Buiten", color: COLORS.out, width: 1.2, pts: col(3).concat(p ? p.t.map((t, i) => [t, p.tout[i]]) : []), unit: "°C", axis: "right" });
+    const out = [{ name: "Buiten", color: COLORS.out, width: 1.4, pts: col(3), unit: "°C" }];
+    if (p) out.push({ name: "Buiten (verwachting)", color: COLORS.out, width: 1.4, dash: "5 4", pts: p.t.map((t, i) => [t, p.tout[i]]), unit: "°C" });
     if (p) {
       temp.push({ name: "Verwachting met plan", color: COLORS.pred, width: 2, dash: "6 4", pts: p.t.map((t, i) => [t, p.T[i]]), unit: "°C" });
       temp.push({ name: "Verwachting zonder ingrijpen", color: COLORS.base, width: 1.4, dash: "2 4", pts: p.t.map((t, i) => [t, p.baseline[i]]), unit: "°C" });
@@ -476,41 +568,57 @@ class KlimaatMpcPanel extends HTMLElement {
       if (p.cv.some((v) => v > 0)) energy.push({ name: "CV (gepland, °C/u)", color: COLORS.cv, width: 1.4, dash: "3 3", pts: p.t.map((t, i) => [t, p.cv[i]]), unit: "°C/u" });
     }
     const hum = col(2).length ? [{ name: "Vochtigheid", color: COLORS.hum, width: 1.8, pts: col(2), unit: "%" }] : null;
-    // visible window: the chosen period ending "now - offset"; when live, the forecast is appended
+    // visible window: the chosen period ending "now - offset" (live: plus the forecast), or the zoomed view.
+    // All data stays in the series; drawChart clips to the plot, so dragging reveals more.
     const now = Date.now() / 1000;
     const end = now - this._offset * 3600;
-    const t0 = end - this._hours * 3600;
-    const t1 = this._offset === 0 && p ? Math.max(end, p.t[p.t.length - 1]) : end;
-    const clip = (pts) => {
-      // keep points inside the window, plus the last one before it so step lines start at the edge
-      const out = [];
-      let before = null;
-      for (const q of pts) {
-        if (q[0] < t0) before = q;
-        else if (q[0] <= t1) out.push(q);
-      }
-      if (before && before[1] != null) out.unshift([t0, before[1]]);
-      return out;
-    };
-    const win = (series) => series.map((s) => (s.band ? { ...s, lo: clip(s.lo), hi: clip(s.hi) } : { ...s, pts: clip(s.pts) }))
-      .filter((s) => (s.band ? s.lo.length : s.pts.length));
+    let t0 = end - this._hours * 3600;
+    let t1 = this._offset === 0 && p ? Math.max(end, p.t[p.t.length - 1]) : end;
+    if (this._view) ({ t0, t1 } = this._view);
+    const bounds = { min: Math.min(h.length ? h[0][0] : now - 3600, now - 3600), max: p ? p.t[p.t.length - 1] : now };
+    const keep = (series) => series.filter((s) => (s.band ? s.lo.length : s.pts.length));
     return {
       win: { start: t0, end },
-      temp: { series: win(temp), t0, t1 },
-      energy: { series: win(energy), t0, t1 },
-      hum: hum ? { series: win(hum), t0, t1: end } : null,
+      bounds,
+      temp: { series: keep(temp), t0, t1 },
+      out: { series: keep(out), t0, t1, height: 110, ticks: 3 },
+      energy: { series: keep(energy), t0, t1 },
+      hum: hum ? { series: hum, t0, t1 } : null,
     };
   }
 
   _legend(c) {
-    return `<div class="legend">${c.series.map((s) => `<span><i style="background:${s.band ? s.color : "transparent"};border-top:2px ${s.dash ? "dashed" : "solid"} ${s.band ? "transparent" : s.color}"></i>${esc(s.name)}${s.axis === "right" ? " (rechter as)" : ""}</span>`).join("")}</div>`;
+    const vis = c.series.filter((s) => (s.band ? s.lo : s.pts).some((q) => q[0] >= c.t0 && q[0] <= c.t1));
+    return `<div class="legend">${vis.map((s) => `<span><i style="background:${s.band ? s.color : "transparent"};border-top:2px ${s.dash ? "dashed" : "solid"} ${s.band ? "transparent" : s.color}"></i>${esc(s.name)}${s.axis === "right" ? " (rechter as)" : ""}</span>`).join("")}</div>`;
   }
 
   _bindCharts() {
     this.shadowRoot.querySelectorAll("[data-chart]").forEach((el) => {
-      const c = this._charts[el.dataset.chart];
-      if (c) drawChart(el, c);
+      const c = el.dataset.chart.startsWith("fc-") ? this._fcCharts?.[el.dataset.chart] : this._charts[el.dataset.chart];
+      if (!c) return;
+      if (!el.dataset.chart.startsWith("fc-")) {
+        c.onView = (a, b, final) => this._setView(a, b, final);
+        c.onDrag = (n) => { this._drag = Math.max(0, this._drag + n); };
+        c.onReset = () => { this._view = null; this._render(); };
+      }
+      drawChart(el, c);
     });
+  }
+
+  // shared zoom/pan of all analysis charts; clamped to the stored history .. end of forecast
+  _setView(t0, t1, final) {
+    const b = this._charts.bounds || { min: t0, max: t1 };
+    let span = Math.min(Math.max(1800, t1 - t0), b.max - b.min);
+    t0 = Math.min(Math.max(t0, b.min), b.max - span);
+    this._view = { t0, t1: t0 + span };
+    this.shadowRoot.querySelectorAll("[data-chart]").forEach((el) => {
+      const c = this._charts[el.dataset.chart];
+      if (c) { c.t0 = this._view.t0; c.t1 = this._view.t1; drawChart(el, c); }
+    });
+    if (final) {
+      clearTimeout(this._viewTimer);
+      this._viewTimer = setTimeout(() => { if (!this._drag) this._render(); }, 500);
+    }
   }
 
   // ------------------------------------------------------------------ settings
@@ -527,10 +635,12 @@ class KlimaatMpcPanel extends HTMLElement {
     html += sect("⚡", "Regelen", "", `
       ${row("Actief regelen", chk("global", "active_control", s.active_control), "Uit = alleen observeren en adviseren, er wordt niets aangestuurd")}
       ${row("Override-duur", num("global", "override_minutes", s.override_minutes, { step: 15, min: 15, unit: "min" }), "Hoe lang een temperatuur uit HomeKit of handmatige bediening van de airco voorrang krijgt")}`);
-    html += sect("✈", "Vakantie", "Alle kamers houden alleen een minimum/maximum aan.", `
+    html += sect("✈", "Vakantie", "Alle kamers houden alleen een minimum aan. Met een thuiskomstmoment kijkt MPC vooruit: het huis is dan weer op temperatuur (warmt of koelt alleen voor als het weer dat nodig maakt), daarna gaat vakantie vanzelf uit.", `
       ${row("Vakantiemodus", chk("global", "vacation", s.vacation))}
+      ${row("Thuis op", `<input type="datetime-local" data-scope="global" data-key="vacation_until" value="${esc(s.vacation_until || "")}">`, "Leeg = tot je vakantie zelf uitzet")}
       ${row("Minimaal", num("global", "vacation_temp", s.vacation_temp, { unit: C }), "Verwarmt pas onder deze temperatuur")}
-      ${row("Maximaal", num("global", "vacation_cool_max", s.vacation_cool_max, { unit: C }), "Koelt pas boven deze temperatuur")}`);
+      ${row("Koelen tijdens vakantie", chk("global", "vacation_cool", s.vacation_cool), "Uit = in de zomer wordt er helemaal niet gekoeld")}
+      ${s.vacation_cool ? row("Maximaal", num("global", "vacation_cool_max", s.vacation_cool_max, { unit: C }), "Koelt pas boven deze temperatuur") : ""}`);
     html += sect("☀️", "Zon als buffer", "Bij zonne-overschot mag MPC een kamer iets extra verwarmen/koelen, zodat je later minder stroom koopt.", `
       ${row("Zonne-buffer gebruiken", chk("global", "solar_boost", s.solar_boost))}
       ${row("Maximale buffer", num("global", "max_boost", s.max_boost, { step: 0.5, min: 0.5, max: 2, unit: C }), "Hoeveel boven/onder het doel")}`);
@@ -558,15 +668,17 @@ class KlimaatMpcPanel extends HTMLElement {
         <div class="acc-body">
         ${row("Verbergen in overzicht", chk("room", "hidden", r.hidden, r.area_id), rs.hidden_set ? "" : "Automatisch: verborgen zolang er geen airco/CV gekoppeld is")}`;
       if (r.controllable) {
+        const coolOnly = rs.room_mode === "cool";
         html += `<h4>Temperaturen</h4>
         ${row("Meeregelen", chk("room", "control", rs.control, r.area_id), "Uit = deze kamer niet aansturen")}
-        ${row("Dagtemperatuur", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id))}
-        ${row("Nacht / afwezig", num("room", "night_temp", rs.night_temp, { unit: C }, r.area_id))}
-        ${r.airco ? row("Maximaal bij nacht/afwezig", num("room", "cool_max", rs.cool_max, { unit: C }, r.area_id), "Koelt 's nachts/afwezig pas boven deze temperatuur") : ""}
-        ${row("Comforttolerantie", num("room", "comfort_tol", rs.comfort_tol, { step: 0.1, unit: C }, r.area_id), "Hoeveel onder het doel nog acceptabel is")}
+        ${coolOnly
+          ? row("Koelen tot (comfortperiode)", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id), "Bijv. slaaptemperatuur")
+          : row("Dagtemperatuur", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id)) + row("Nacht / afwezig", num("room", "night_temp", rs.night_temp, { unit: C }, r.area_id))}
+        ${r.airco ? row(coolOnly ? "Maximaal buiten comfortperiode" : "Maximaal bij nacht/afwezig", num("room", "cool_max", rs.cool_max, { unit: C }, r.area_id), coolOnly ? "Overdag, afwezig of op vakantie mag het warm worden tot hier" : "Koelt 's nachts/afwezig pas boven deze temperatuur") : ""}
+        ${row("Comforttolerantie", num("room", "comfort_tol", rs.comfort_tol, { step: 0.1, unit: C }, r.area_id), coolOnly ? "Hoeveel boven de koelgrens nog acceptabel is" : "Hoeveel onder het doel nog acceptabel is")}
         <h4>Schema</h4>
-        ${row("Werkdag: dag van – tot", tim("weekday_start", rs.weekday_start, r.area_id) + tim("weekday_end", rs.weekday_end, r.area_id))}
-        ${row("Weekend: dag van – tot", tim("weekend_start", rs.weekend_start, r.area_id) + tim("weekend_end", rs.weekend_end, r.area_id))}
+        ${row(coolOnly ? "Werkdag: comfort van – tot" : "Werkdag: dag van – tot", tim("weekday_start", rs.weekday_start, r.area_id) + tim("weekday_end", rs.weekday_end, r.area_id), coolOnly ? "Bijv. slaaptijd; mag over middernacht" : "")}
+        ${row(coolOnly ? "Weekend: comfort van – tot" : "Weekend: dag van – tot", tim("weekend_start", rs.weekend_start, r.area_id) + tim("weekend_end", rs.weekend_end, r.area_id))}
         ${row("Maximaal voorverwarmen", num("room", "preheat_max", rs.preheat_max, { step: 15, unit: "min" }, r.area_id), "Hoe ver vóór de dagstart MPC mag beginnen. De dagtemperatuur blijft altijd staan tot de nacht begint.")}`;
         if (r.airco) {
           html += `<h4>Airco</h4>
@@ -618,7 +730,9 @@ class KlimaatMpcPanel extends HTMLElement {
         <ul><li>Temperatuur instellen in HomeKit = <b>override</b> voor ${fmt(s.override_minutes, 0)} minuten, daarna weer het schema.</li>
         <li>Bedien je de airco met de afstandsbediening of app, dan pauzeert MPC die kamer ${fmt(s.override_minutes, 0)} minuten.</li>
         <li>In observeermodus geeft de entiteit alles gewoon door aan de airco.</li></ul>`)}
-      ${card("✈", "Vakantie en afwezig", `<p><b>Vakantiemodus</b> zet alle kamers op minimaal ${fmt(s.vacation_temp, 1, "°")} en koelt pas boven ${fmt(s.vacation_cool_max, 0, "°")}. Met een aanwezigheidssensor gaat het huis bij vertrek automatisch naar de nacht-/afwezigtemperatuur.</p>`)}
+      ${card("✈", "Vakantie en afwezig", `<p><b>Vakantiemodus</b> houdt alle kamers op minimaal ${fmt(s.vacation_temp, 1, "°")}${s.vacation_cool ? ` en koelt pas boven ${fmt(s.vacation_cool_max, 0, "°")}` : "; koelen gebeurt dan niet"}. Vul bij <b>Thuis op</b> in wanneer jullie terugkomen: MPC kijkt vooruit en zorgt dat het huis dan op temperatuur is. Wordt het buiten vanzelf koeler, dan wordt er niet onnodig voorgekoeld. Daarna gaat vakantie vanzelf uit.</p>
+        <p>Met een aanwezigheidssensor gaat het huis bij vertrek automatisch naar de nacht-/afwezigtemperatuur.</p>`)}
+      ${card("🛏", "Kamer die alleen koelt (slaapkamer)", `<p>Staat een kamer op <b>❄ Koelen</b>, dan is het schema de <b>comfortperiode</b> (bijv. slaaptijd 22:30–07:00) en de temperatuur de <b>koelgrens</b> in die periode. Daarbuiten, als niemand thuis is of op vakantie mag het warm worden tot de maximumtemperatuur. Verwarmd wordt er nooit, dus in de winter doet zo'n kamer niets.</p>`)}
       ${card("🏢", "Kamers en verdiepingen", `<p>Alle ruimtes uit Home Assistant worden ingelezen en gegroepeerd per verdieping. Ruimtes zonder airco of CV zijn standaard verborgen; je kunt ze per kamer zichtbaar maken bij Instellingen.</p>`)}
       ${card("📈", "Grafieken lezen", `<ul><li><b>Oranje lijn</b>: gemeten kamertemperatuur; <b>oranje stippel</b>: verwachting met het plan.</li>
         <li><b>Paarse stippel</b>: verwachting als je niets verandert.</li><li><b>Groen vlak</b>: gewenste bandbreedte; <b>blauwe trap</b>: airco-stand.</li>
@@ -630,16 +744,20 @@ class KlimaatMpcPanel extends HTMLElement {
 // ---------------------------------------------------------------------- chart
 function drawChart(el, c) {
   const W = Math.max(300, el.clientWidth || 600);
-  const H = W < 500 ? 220 : 280;
+  const H = c.height || (W < 500 ? 220 : 280);
   const pad = { l: 40, r: 44, t: 10, b: 26 };
+  el._c = c; el._W = W; el._pad = pad;
+  if (c.onView) bindChartGestures(el);
   const t0 = c.t0, t1 = c.t1;
   if (!isFinite(t0) || !isFinite(t1) || t1 <= t0) { el.innerHTML = `<div class="muted">Nog geen gegevens.</div>`; return; }
   const range = (axis) => {
+    // y-range from what is visible (plus a little margin), so zooming in also zooms vertically
+    const m = (t1 - t0) * 0.02;
     let lo = Infinity, hi = -Infinity;
     for (const s of c.series) {
       if ((s.axis || "left") !== axis) continue;
       const pts = s.band ? s.lo.concat(s.hi) : s.pts;
-      for (const p of pts) { if (p[1] == null) continue; lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
+      for (const p of pts) { if (p[1] == null || p[0] < t0 - m || p[0] > t1 + m) continue; lo = Math.min(lo, p[1]); hi = Math.max(hi, p[1]); }
     }
     if (!isFinite(lo)) return null;
     const minSpan = Math.min(1, Math.max(0.02, Math.max(Math.abs(hi), Math.abs(lo)) * 0.2));
@@ -664,8 +782,8 @@ function drawChart(el, c) {
   };
   let svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}">`;
   const ticks = (r, n) => { const out = []; const st = niceStep((r[1] - r[0]) / n); for (let v = Math.ceil(r[0] / st) * st; v <= r[1]; v += st) out.push(+v.toFixed(4)); return out; };
-  if (yl) for (const v of ticks(yl, 5)) svg += `<line class="grid" x1="${pad.l}" x2="${W - pad.r}" y1="${Y(v)}" y2="${Y(v)}"/><text class="ax" x="${pad.l - 4}" y="${Y(v) + 4}" text-anchor="end">${+v.toFixed(2)}</text>`;
-  if (yr) for (const v of ticks(yr, 5)) svg += `<text class="ax" x="${W - pad.r + 4}" y="${Y(v, "right") + 4}">${+v.toFixed(2)}</text>`;
+  if (yl) for (const v of ticks(yl, c.ticks || 5)) svg += `<line class="grid" x1="${pad.l}" x2="${W - pad.r}" y1="${Y(v)}" y2="${Y(v)}"/><text class="ax" x="${pad.l - 4}" y="${Y(v) + 4}" text-anchor="end">${+v.toFixed(2)}</text>`;
+  if (yr) for (const v of ticks(yr, c.ticks || 5)) svg += `<text class="ax" x="${W - pad.r + 4}" y="${Y(v, "right") + 4}">${+v.toFixed(2)}</text>`;
   const span = t1 - t0;
   const tstep = span > 4 * 86400 ? 86400 : span > 36 * 3600 ? 6 * 3600 : 3 * 3600;
   const first = Math.ceil(t0 / tstep) * tstep;
@@ -676,6 +794,8 @@ function drawChart(el, c) {
   }
   const nowX = X(Date.now() / 1000);
   if (nowX > pad.l && nowX < W - pad.r) svg += `<rect class="future" x="${nowX}" y="${pad.t}" width="${W - pad.r - nowX}" height="${H - pad.t - pad.b}"/><line class="now" x1="${nowX}" x2="${nowX}" y1="${pad.t}" y2="${H - pad.b}"/><text class="ax" x="${nowX + 4}" y="${pad.t + 10}">nu</text>`;
+  // nested svg = clip the data to the plot area (data outside the window is kept for dragging)
+  svg += `<svg x="${pad.l}" y="0" width="${W - pad.l - pad.r}" height="${H}" viewBox="${pad.l} 0 ${W - pad.l - pad.r} ${H}" overflow="hidden">`;
   for (const s of c.series) {
     if (s.band) {
       if (!s.lo.length) continue;
@@ -686,6 +806,7 @@ function drawChart(el, c) {
     }
     svg += `<path d="${path(s.pts, s.axis, s.step)}" fill="none" stroke="${s.color}" stroke-width="${s.width || 1.5}" ${s.dash ? `stroke-dasharray="${s.dash}"` : ""} stroke-linejoin="round" stroke-linecap="round"/>`;
   }
+  svg += `</svg>`;
   svg += `<line class="hover" x1="0" x2="0" y1="${pad.t}" y2="${H - pad.b}" style="display:none"/><rect class="capture" x="${pad.l}" y="${pad.t}" width="${W - pad.l - pad.r}" height="${H - pad.t - pad.b}" fill="transparent"/></svg><div class="tip" style="display:none"></div>`;
   el.innerHTML = svg;
   const cap = el.querySelector(".capture"), hl = el.querySelector(".hover"), tip = el.querySelector(".tip");
@@ -708,6 +829,76 @@ function drawChart(el, c) {
   cap.addEventListener("mousemove", move);
   cap.addEventListener("touchmove", move, { passive: true });
   cap.addEventListener("mouseleave", () => { hl.style.display = "none"; tip.style.display = "none"; });
+}
+
+// drag = pan, wheel / pinch = zoom, double click = back. Bound once per chart element (it survives redraws).
+function bindChartGestures(el) {
+  if (el._gestures) return;
+  el._gestures = true;
+  const ptrs = new Map();
+  let start = null;
+  const plotW = () => el._W - el._pad.l - el._pad.r;
+  const xOf = (clientX) => clientX - el.getBoundingClientRect().left;
+  const snap = () => ({ t0: el._c.t0, t1: el._c.t1, ptrs: new Map(ptrs) });
+  let wheelT = null;
+  el.addEventListener("wheel", (ev) => {
+    const c = el._c;
+    if (!c || !c.onView) return;
+    ev.preventDefault();
+    const span = c.t1 - c.t0;
+    const tm = c.t0 + ((xOf(ev.clientX) - el._pad.l) / plotW()) * span;
+    if (Math.abs(ev.deltaX) > Math.abs(ev.deltaY)) {  // horizontal trackpad swipe = pan
+      const dt = (ev.deltaX / plotW()) * span;
+      c.onView(c.t0 + dt, c.t1 + dt, false);
+    } else {
+      const f = Math.exp(Math.max(-0.5, Math.min(0.5, ev.deltaY * 0.0015)));
+      c.onView(tm - (tm - c.t0) * f, tm + (c.t1 - tm) * f, false);
+    }
+    clearTimeout(wheelT);
+    wheelT = setTimeout(() => el._c.onView(el._c.t0, el._c.t1, true), 250);
+  }, { passive: false });
+  el.addEventListener("pointerdown", (ev) => {
+    if (!el._c || !el._c.onView || (ev.pointerType === "mouse" && ev.button !== 0)) return;
+    try { el.setPointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
+    if (!ptrs.size) el._c.onDrag && el._c.onDrag(1);
+    ptrs.set(ev.pointerId, ev.clientX);
+    start = snap();
+    el.classList.add("dragging");
+  });
+  el.addEventListener("pointermove", (ev) => {
+    if (!ptrs.has(ev.pointerId) || !start) return;
+    ptrs.set(ev.pointerId, ev.clientX);
+    const pw = plotW(), span = start.t1 - start.t0;
+    if (ptrs.size === 1) {
+      const dx = ev.clientX - (start.ptrs.get(ev.pointerId) ?? ev.clientX);
+      const dt = (-dx / pw) * span;
+      el._c.onView(start.t0 + dt, start.t1 + dt, false);
+    } else {
+      const ids = [...ptrs.keys()].slice(0, 2);
+      if (!ids.every((i) => start.ptrs.has(i))) { start = snap(); return; }
+      const a0 = xOf(start.ptrs.get(ids[0])), b0 = xOf(start.ptrs.get(ids[1]));
+      const a1 = xOf(ptrs.get(ids[0])), b1 = xOf(ptrs.get(ids[1]));
+      if (Math.abs(b0 - a0) < 20 || Math.abs(b1 - a1) < 20) return;
+      // the moments under both fingers stay under the fingers
+      const ta = start.t0 + ((a0 - el._pad.l) / pw) * span, tb = start.t0 + ((b0 - el._pad.l) / pw) * span;
+      const sp = (tb - ta) / (b1 - a1);
+      const nt0 = ta - (a1 - el._pad.l) * sp;
+      el._c.onView(nt0, nt0 + pw * sp, false);
+    }
+  });
+  const end = (ev) => {
+    if (!ptrs.has(ev.pointerId)) return;
+    ptrs.delete(ev.pointerId);
+    start = ptrs.size ? snap() : null;
+    if (!ptrs.size) {
+      el.classList.remove("dragging");
+      el._c.onDrag && el._c.onDrag(-1);
+      el._c.onView(el._c.t0, el._c.t1, true);
+    }
+  };
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", end);
+  el.addEventListener("dblclick", () => el._c.onReset && el._c.onReset());
 }
 
 function niceStep(raw) {
@@ -903,7 +1094,21 @@ details:not(.acc) summary { cursor:pointer; }
 .help p { font-size:14px; line-height:1.55; margin:6px 0; }
 .help li { margin:4px 0; }
 /* charts */
-.chart { position:relative; width:100%; overflow:hidden; }
+.chart { position:relative; width:100%; overflow:hidden; touch-action: pan-y; user-select:none; -webkit-user-select:none; cursor: grab; }
+.chart.dragging { cursor: grabbing; }
+.chart.dragging .tip, .chart.dragging .hover { display:none !important; }
+.subchart { margin-top:6px; border-top:1px dashed var(--line); padding-top:4px; position:relative; }
+.sublbl { position:absolute; left:44px; top:6px; font-size:11px; color: var(--secondary-text-color); z-index:1; pointer-events:none; }
+.fc-card { border-color: var(--acc); }
+.fc-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.fc-sum { display:flex; gap:16px; flex-wrap:wrap; font-size:13px; margin:4px 0 8px; color: var(--secondary-text-color); }
+.fc-sum b { color: var(--primary-text-color); }
+.tile.click { cursor:pointer; font:inherit; color:inherit; text-align:left; width:100%; transition: border-color .15s, transform .15s; }
+.tile.click:hover { border-color: var(--acc); }
+.tile.click.sel { border-color: var(--acc); box-shadow: 0 0 0 1px var(--acc) inset; }
+.tile .more { font-size:11px; color: var(--acc); }
+.vac-until { display:flex; align-items:center; gap:6px; font-size:12px; color: var(--secondary-text-color); }
+.vac-until input { font:inherit; color: var(--primary-text-color); background: var(--soft); border:1px solid var(--line); border-radius:10px; padding:5px 8px; }
 .chart svg { display:block; }
 .chart .grid { stroke: var(--line); stroke-width:1; }
 .chart .ax { fill: var(--secondary-text-color); font-size:11px; }

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.2.2"
+VERSION = "0.3.0"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -44,7 +44,10 @@ DEFAULT_GLOBAL = {
     "active_control": False,
     "vacation": False,
     "vacation_since": None,
+    # local "YYYY-MM-DDTHH:MM"; "" = open end. MPC plans the home-coming (pre-heat/-cool) and ends vacation itself
+    "vacation_until": "",
     "vacation_temp": 15.0,
+    "vacation_cool": False,  # summer: no cooling at all while away on vacation (unless enabled)
     "vacation_cool_max": 30.0,
     "override_minutes": 60,
     "fixed_price": 0.25,

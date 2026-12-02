@@ -54,6 +54,7 @@ def _state(mgr) -> dict[str, Any]:
 def async_register_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_subscribe)
     websocket_api.async_register_command(hass, ws_detail)
+    websocket_api.async_register_command(hass, ws_forecast)
     websocket_api.async_register_command(hass, ws_set_global)
     websocket_api.async_register_command(hass, ws_set_room)
     websocket_api.async_register_command(hass, ws_reset)
@@ -94,6 +95,16 @@ def ws_detail(hass: HomeAssistant, connection: websocket_api.ActiveConnection, m
         connection.send_error(msg["id"], "not_found", "Kamer niet gevonden")
         return
     connection.send_result(msg["id"], mgr.room_detail(room, min(168.0, msg["hours"])))
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/forecast"})
+@callback
+def ws_forecast(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    mgr = _mgr(hass)
+    if mgr is None:
+        connection.send_error(msg["id"], "not_ready", "Klimaat MPC is niet geladen")
+        return
+    connection.send_result(msg["id"], mgr.forecast_detail())
 
 
 @websocket_api.websocket_command({

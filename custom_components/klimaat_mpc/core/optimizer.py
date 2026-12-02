@@ -90,7 +90,14 @@ def _segment_setup(prob: dict[str, Any], seg: dict[str, Any]) -> dict[str, Any]:
         if prob["setback_mode"] == "optimal":
             opts.append((None, "off"))
     else:  # vacation
-        opts = [((seg["low"] if sreg == "heat" else seg["high"]), rm), (None, "off")]
+        # explicit heat/cool mode: an "auto" airco at a low setpoint would start cooling in summer
+        vmode = sreg if rm == "auto" else rm
+        if sreg == "heat":
+            opts = [(seg["low"], vmode), (None, "off")]
+        elif seg["high"] < 50:
+            opts = [(seg["high"], vmode), (None, "off")]
+        else:  # no cooling during vacation
+            opts = [(None, "off")]
     if not has_cv or rm in ("cool", "off") or (strat == "off" and has_airco):
         cvm = 0
     elif cv_primary:

@@ -913,6 +913,9 @@ class KlimaatManager:
         else:
             baseline = {"teff": None, "mode": "off"}
         fixed_boost = None
+        if room.locked and room.locked.get("mode") == "auto":
+            # locked before v0.4 on the airco's own auto mode: plan again and re-apply as heat/cool
+            room.locked = None
         lk = room.locked
         if lk and lk.get("boost") and lk.get("boost_end") and lk["boost_end"] > time.time():
             fixed_boost = {"start": 0, "end": int(math.ceil((lk["boost_end"] - time.time()) / STEP_S)),
@@ -982,9 +985,6 @@ class KlimaatManager:
         if ev is None:
             return
         lk = room.locked
-        if lk and lk.get("mode") == "auto":
-            # locked before v0.4 on the airco's own auto mode: re-apply now as heat/cool
-            room.locked = lk = None
         # --- manual change on the airco itself (remote / app) -> pause
         if active and room.airco and room.last_cmd and r["available"]:
             lc = room.last_cmd
@@ -1231,8 +1231,8 @@ class KlimaatManager:
         if mode == "auto" and not force:
             # the airco itself only ever gets heat or cool (its own auto mode is unpredictable)
             T = (room.now or {}).get("T")
-            ref = sp if sp is not None else _f(a.attributes.get(ATTR_TEMPERATURE))
-            mode = "cool" if (T is not None and ref is not None and T > ref + 1.0) else "heat"
+            high = room.high_now()
+            mode = "cool" if (T is not None and high is not None and T > high) else "heat"
         hmode = self._mode_for(room, mode) if mode else None
         if mode and mode not in ("auto", "heat", "cool", "off") and not force:
             hmode = None

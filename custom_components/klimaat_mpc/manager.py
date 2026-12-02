@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import ATTR_TEMPERATURE, STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.const import ATTR_TEMPERATURE, EVENT_HOMEASSISTANT_STOP, STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State, callback
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
@@ -295,6 +295,8 @@ class Room:
             "changes": self.changes,
             "last_emergency": self.last_emergency,
             "fan_until": self.fan_until,
+            # the learning window (45 min) survives a restart instead of starting over
+            "samples": list(self.samples),
         }
 
     def load_state(self, d: dict[str, Any] | None) -> None:
@@ -307,6 +309,7 @@ class Room:
         self.changes = d.get("changes") or []
         self.last_emergency = float(d.get("last_emergency") or 0)
         self.fan_until = float(d.get("fan_until") or 0)
+        self.samples = deque(d.get("samples") or [], maxlen=self.samples.maxlen)
 
 
 class KlimaatManager:
@@ -355,6 +358,12 @@ class KlimaatManager:
             room.history = hist.get(area_id) or []
 
         self._unsubs.append(async_track_time_interval(self.hass, self._tick, timedelta(seconds=60)))
+
+        async def _on_stop(_event: Any) -> None:
+            # HA does not unload integrations on shutdown: save what was learned since the last save
+            await self.async_save(all_=True)
+
+        self._unsubs.append(self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, _on_stop))
         self.hass.async_create_task(self._tick(None))
 
     async def async_unload(self) -> None:

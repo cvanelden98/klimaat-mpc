@@ -71,7 +71,7 @@ def _remove_stale_devices(hass: HomeAssistant, entry: ConfigEntry, mgr: KlimaatM
         ids = {i[1] for i in dev.identifiers if i[0] == DOMAIN}
         if ids and not ids & keep:
             _LOGGER.info("Removing stale device %s", dev.name)
-            reg.async_update_device(dev.id, remove_config_entry_id=entry.entry_id)
+            reg.async_remove_device(dev.id)
 
 
 async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEntry, device: dr.DeviceEntry) -> bool:

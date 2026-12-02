@@ -26,7 +26,9 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
   ("houd tussen 21 en 23"), ventilatorsnelheid, zwenken en ventilatormodus (gespiegeld van de airco),
   vochtigheid. Een temperatuur of bereik instellen vanuit HomeKit = override van 1 uur (instelbaar).
   Annuleren kan met de schakelaar *Override* van de kamer (ook in HomeKit) of met *✕ annuleren* op
-  het dashboard; daarna gaat de ventilator terug naar automatisch.
+  het dashboard (knop *Stoppen* op de kamerkaart). MPC doet zelf niets met de ventilator: die blijft op
+  automatisch. Zet je hem via HomeKit op een andere stand, dan gaat hij na de override-tijd (of bij
+  *Stoppen*) terug naar automatisch.
 - **Observeermodus** (standaard): alles wordt berekend en geleerd, en in het logboek staat wat de
   MPC *zou* doen. Met één knop (*Actief regelen*) neemt hij het over.
 - **Dashboard** in de zijbalk (*Klimaat*): overzicht per verdieping, analyse met grafieken

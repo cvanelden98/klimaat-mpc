@@ -251,7 +251,8 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
         await self.async_set_hvac_mode(HVACMode.OFF)
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
-        await self.mgr.async_passthrough(self.room, "set_fan_mode", {"fan_mode": fan_mode})
+        await self.mgr.async_user_set_fan(self.room, fan_mode)
+        self.async_write_ha_state()
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         await self.mgr.async_passthrough(self.room, "set_swing_mode", {"swing_mode": swing_mode})

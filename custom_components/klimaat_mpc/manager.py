@@ -125,6 +125,7 @@ class Room:
         self.emerg_since: float | None = None
         self.switch_since: float | None = None
         self.synced = False  # airco compared with the restored lock after a (re)start
+        self.fan_until = 0.0  # fan speed changed via HomeKit: back to auto after the override time
         self.last_emergency = 0.0
         self.cv_on = False
         self.cv_assist_since: float | None = None
@@ -253,7 +254,8 @@ class Room:
 
     def override_active(self) -> bool:
         now = time.time()
-        return bool((self.override and self.override["until"] > now) or self.manual_until > now)
+        return bool((self.override and self.override["until"] > now) or self.manual_until > now
+                    or self.fan_until > now)
 
     def add_log(self, text: str, applied: bool, kind: str = "info") -> None:
         self.log.append({"ts": time.time(), "text": text, "applied": applied, "kind": kind})
@@ -292,6 +294,7 @@ class Room:
             "log": self.log[-150:],
             "changes": self.changes,
             "last_emergency": self.last_emergency,
+            "fan_until": self.fan_until,
         }
 
     def load_state(self, d: dict[str, Any] | None) -> None:
@@ -303,6 +306,7 @@ class Room:
         self.log = d.get("log") or []
         self.changes = d.get("changes") or []
         self.last_emergency = float(d.get("last_emergency") or 0)
+        self.fan_until = float(d.get("fan_until") or 0)
 
 
 class KlimaatManager:
@@ -543,6 +547,8 @@ class KlimaatManager:
         room.override = {"target": target, "high": high, "start": now,
                          "until": now + 60 * float(self.settings["override_minutes"])}
         room.manual_until = 0
+        if room.fan_until:
+            room.fan_until = max(room.fan_until, room.override["until"])
         room.replan = True
         rng = f"{target:.1f}–{high:.1f}" if high is not None else f"{target:.1f}"
         room.add_log(f"Override {rng} °C tot "
@@ -553,9 +559,10 @@ class KlimaatManager:
 
     async def async_cancel_override(self, room: Room) -> None:
         """Stop a HomeKit override or a manual pause now: back to the schedule."""
-        had = room.override_active()
+        had = room.override_active() or room.fan_until > 0
         room.override = None
         room.manual_until = 0
+        room.fan_until = 0
         room.locked = None  # re-apply the current schedule setting to the airco
         room.replan = True
         if had:
@@ -593,6 +600,24 @@ class KlimaatManager:
         self.save_settings_soon()
         room.add_log(f"Modus gewijzigd naar {mode}", True, "user")
         await self._tick(None)
+
+    async def async_user_set_fan(self, room: Room, fan_mode: str) -> None:
+        """Fan speed from HomeKit: passed on; MPC never touches the fan itself, but puts it back
+        on auto after the override time (or when the override is cancelled)."""
+        await self.async_passthrough(room, "set_fan_mode", {"fan_mode": fan_mode})
+        if not self.settings["active_control"]:
+            return
+        if str(fan_mode).lower() in ("auto", "automatic", "automatisch"):
+            room.fan_until = 0
+            return
+        minutes = float(self.settings["override_minutes"])
+        until = room.override["until"] if room.override and room.override["until"] > time.time() else \
+            time.time() + 60 * minutes
+        room.fan_until = until
+        room.add_log(f"Ventilator op {fan_mode} tot "
+                     f"{dt_util.as_local(dt_util.utc_from_timestamp(until)).strftime('%H:%M')}, daarna weer automatisch",
+                     True, "user")
+        self.notify()
 
     async def async_passthrough(self, room: Room, service: str, data: dict[str, Any]) -> None:
         if not room.airco:
@@ -649,6 +674,10 @@ class KlimaatManager:
                 room.override = None
                 room.replan = True
                 room.add_log("Override verlopen, terug naar schema", False, "info")
+                room.fan_until = 0
+                await self._reset_fan(room)
+            if room.fan_until and room.fan_until <= now_ts:
+                room.fan_until = 0
                 await self._reset_fan(room)
             if room.replan or now_ts - room.plan_ts > STEP_S:
                 await self._plan_room(room, now, g, r)
@@ -1347,6 +1376,7 @@ class KlimaatManager:
             "locked": room.locked,
             "override": room.override if room.override and room.override["until"] > time.time() else None,
             "manual_until": room.manual_until or None,
+            "fan_until": room.fan_until or None,
             "now": plan.get("now"),
             "next": nxt,
             "pred_1h": plan["T"][4] if plan.get("ok") else None,

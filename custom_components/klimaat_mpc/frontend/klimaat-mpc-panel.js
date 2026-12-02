@@ -168,7 +168,7 @@ class KlimaatMpcPanel extends HTMLElement {
     } else if (a === "cancel-override") {
       this._ws({ type: `${DOMAIN}/cancel_override`, area_id: room });
       const r = this._roomById(room);
-      if (r) { r.override = null; r.manual_until = null; }
+      if (r) { r.override = null; r.manual_until = null; r.fan_until = null; }
       this._render();
     } else if (a === "reset") {
       if (confirm("Het geleerde model van deze kamer wissen? Het leren begint dan opnieuw.")) this._ws({ type: `${DOMAIN}/reset_model`, area_id: room });
@@ -425,7 +425,16 @@ class KlimaatMpcPanel extends HTMLElement {
     if (!gs.active_control) badge = ["muted", "Observeert"];
     if (s.control === false) badge = ["muted", "Niet meeregelen"];
     if (r.manual_until) badge = ["warn", `Handmatig tot ${hhmm(r.manual_until)}`];
+    if (r.fan_until && !r.override && !r.manual_until) badge = ["warn", `Ventilator tot ${hhmm(r.fan_until)}`];
     if (r.override) badge = ["warn", `Override tot ${hhmm(r.override.until)}`];
+    let ovr = "";
+    if (r.override || r.manual_until || r.fan_until) {
+      const o = r.override;
+      const what = o ? `Override ${fmt(o.target, 1, "°")}${o.high != null ? "–" + fmt(o.high, 1, "°") : ""} tot ${hhmm(o.until)}`
+        : r.manual_until ? `Airco handmatig bediend: MPC pauzeert tot ${hhmm(r.manual_until)}`
+        : `Ventilator handmatig tot ${hhmm(r.fan_until)}`;
+      ovr = `<div class="ovr"><span>✋ ${esc(what)}</span><button class="ovr-btn" data-act="cancel-override" data-room="${r.area_id}" title="Terug naar het schema; ventilator weer op automatisch">Stoppen</button></div>`;
+    }
     const [st, stText] = this._roomState(r, d);
     // temperature bar
     const vals = [s.night_temp, s.day_temp, r.T, r.target].filter((v) => v != null).map(Number);
@@ -448,12 +457,13 @@ class KlimaatMpcPanel extends HTMLElement {
     const aircoTxt = a ? `${esc(AIRCO_MODE[a.mode] || a.mode || "?")} ${fmt(a.sp, 1, "°")}` : "–";
     const nxt = r.next;
     return `<div class="card room ${r.hidden ? "dim" : ""}">
-      <div class="rt"><span class="name">${esc(r.name)}</span><span>${r.override || r.manual_until ? `<button class="link" data-act="cancel-override" data-room="${r.area_id}" title="Override stoppen en terug naar het schema">✕ annuleren</button> ` : ""}<span class="badge ${badge[0]}">${esc(badge[1])}</span></span></div>
+      <div class="rt"><span class="name">${esc(r.name)}</span><span class="badge ${badge[0]}">${esc(badge[1])}</span></div>
       <div class="temp-row">
         <div class="big">${fmt(r.T, 1, "°")}${r.H != null ? `<span class="hum">💧${fmt(r.H, 0, "%")}</span>` : ""}</div>
         <div class="state ${st}">${esc(stText)}${a?.action ? `<small>airco ${esc(ACT_LABEL[a.action] || a.action)}</small>` : ""}</div>
       </div>
       ${bar}
+      ${ovr}
       <div class="stats">
         <div title="${s.room_mode === "auto" && r.high != null ? "Verwarmt tot de ondergrens, koelt pas boven de bovengrens" : ""}"><span>Doel nu</span><b>${fmt(r.target, 1, "°")}${s.room_mode === "auto" && r.high != null ? `–${fmt(r.high, 1, "°")}` : ""}</b></div>
         <div title="Voorspelling van het model"><span>Over 1 uur</span><b>${fmt(r.pred_1h, 1, "°")}</b></div>
@@ -735,7 +745,7 @@ class KlimaatMpcPanel extends HTMLElement {
         <ul><li>Temperatuur instellen in HomeKit = <b>override</b> voor ${fmt(s.override_minutes, 0)} minuten, daarna weer het schema.</li>
         <li>Bedien je de airco met de afstandsbediening of app, dan pauzeert MPC die kamer ${fmt(s.override_minutes, 0)} minuten.</li>
         <li>Een override of pauze stop je met <b>✕ annuleren</b> op de kamerkaart, of met de schakelaar <i>Override</i> van de kamer (ook in HomeKit). Daarna gaat de ventilator weer op automatisch.</li>
-        <li>Kamer op <b>Auto</b>: de airco staat altijd op <i>verwarmen</i> of <i>koelen</i>, nooit op de eigen auto-stand. Hij verwarmt tot de dagtemperatuur en schakelt pas naar koelen als het warmer wordt dan de bovengrens (en terug als het onder de dagtemperatuur zakt).</li>
+        <li>Kamer op <b>Auto</b>: MPC doet niets met de ventilator (die blijft op automatisch); wijzig je hem via HomeKit, dan gaat hij na de override-tijd terug naar automatisch. De airco staat altijd op <i>verwarmen</i> of <i>koelen</i>, nooit op de eigen auto-stand. Hij verwarmt tot de dagtemperatuur en schakelt pas naar koelen als het warmer wordt dan de bovengrens (en terug als het onder de dagtemperatuur zakt).</li>
         <li>In observeermodus geeft de entiteit alles gewoon door aan de airco.</li></ul>`)}
       ${card("✈", "Vakantie en afwezig", `<p><b>Vakantiemodus</b> houdt alle kamers op minimaal ${fmt(s.vacation_temp, 1, "°")}${s.vacation_cool ? ` en koelt pas boven ${fmt(s.vacation_cool_max, 0, "°")}` : "; koelen gebeurt dan niet"}. Vul bij <b>Thuis op</b> in wanneer jullie terugkomen: MPC kijkt vooruit en zorgt dat het huis dan op temperatuur is. Wordt het buiten vanzelf koeler, dan wordt er niet onnodig voorgekoeld. Daarna gaat vakantie vanzelf uit.</p>
         <p>Met een aanwezigheidssensor gaat het huis bij vertrek automatisch naar de nacht-/afwezigtemperatuur.</p>`)}
@@ -1037,6 +1047,9 @@ h4 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color: var(
 .lbar { height:4px; border-radius:999px; background: var(--soft2); margin-top:4px; overflow:hidden; }
 .lbar div { height:100%; background: var(--acc); border-radius:999px; }
 .link { background:none; border:0; color: var(--acc); cursor:pointer; font:inherit; font-size:13px; font-weight:500; padding:4px; }
+.ovr { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:10px 0 2px; padding:8px 8px 8px 12px; border-radius:12px; background: color-mix(in srgb, var(--warning-color, #f59e0b) 16%, transparent); font-size:13px; }
+.ovr-btn { border:0; border-radius:999px; padding:7px 14px; background: var(--warning-color, #f59e0b); color:#fff; font:inherit; font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap; }
+.ovr-btn:hover { filter: brightness(1.08); }
 .link.danger { color: var(--error-color, #c62828); }
 .ghost { background: var(--soft); border:0; color: inherit; font:inherit; font-size:13px; padding:8px 16px; border-radius:999px; cursor:pointer; margin-bottom:6px; }
 .info { display:inline-grid; place-items:center; width:15px; height:15px; border-radius:50%; background: var(--soft2); font-size:10px; font-style:italic; font-weight:700; margin-left:4px; cursor:help; }

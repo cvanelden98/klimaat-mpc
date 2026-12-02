@@ -9,7 +9,7 @@ klimaat-mpc-panel { height:100vh; }
 <script type="module">
 import "/custom_components/klimaat_mpc/frontend/klimaat-mpc-panel.js";
 const now = Math.floor(Date.now()/1000);
-const base = { day_temp:21, night_temp:18, cool_max:26, comfort_tol:0.3, weekday_start:"07:00", weekday_end:"22:30", weekend_start:"08:00", weekend_end:"23:00", room_mode:"auto", setback_mode:"auto", cv_strategy:"assist", cv_primary_below:-10, cv_assist_delay:30, cv_off_temp:15, preheat_max:180, coast_max:60, max_changes:8, emergency_hyst:1.5, emergency_interval:120, hidden:false, control:true };
+const base = { day_temp:21, night_temp:18, day_cool:23, cool_max:26, comfort_tol:0.3, weekday_start:"07:00", weekday_end:"22:30", weekend_start:"08:00", weekend_end:"23:00", room_mode:"auto", setback_mode:"auto", cv_strategy:"assist", cv_primary_below:-10, cv_assist_delay:30, cv_off_temp:15, preheat_max:180, coast_max:60, max_changes:8, emergency_hyst:1.5, emergency_interval:120, hidden:false, control:true };
 const room = (id, name, floor, lvl, ctrl, extra={}) => ({ area_id:id, name, floor:{id:"f"+lvl, name:floor, level:lvl}, controllable:ctrl, hidden:false, settings:{...base}, conf:{}, auto:{temperature_sensor:"sensor.t_"+id},
   T: 20.4 + Math.random(), H: 48 + Math.random()*10,
   airco: ctrl ? {entity:"climate.ac_"+id, mode:"heat_cool", sp:19.5, action:"heating", power:0.6, available:true} : null,
@@ -19,7 +19,7 @@ const room = (id, name, floor, lvl, ctrl, extra={}) => ({ area_id:id, name, floo
 const data = { version:"0.1.0", ts:now, status:"observeren · 2 kamer(s)", settings:{active_control:false, vacation:false, vacation_temp:15, vacation_cool_max:30, override_minutes:60, fixed_price:0.25, feed_in_price:0.05, gas_price:1.4, cv_efficiency:0.95, switch_penalty:0.1, comfort_weight:2, base_load_kw:0.4, solar_boost:true, max_boost:1},
   home:true, outdoor:4.2, cloud:60, ghi:120, pv_now:0.85, grid_now:-0.2, price_now:0.231, price_live:true, pv_forecast_24h:6.4,
   has:{pv:true, price:true, weather:true, grid:true, forecast:48, price_forecast:36},
-  rooms:[ room("woon","Woonkamer","Begane grond",0,true,{cv:{entity:"climate.cv", on:false, commanded:false}, override:{target:22, until:now+2400}}),
+  rooms:[ room("woon","Woonkamer","Begane grond",0,true,{cv:{entity:"climate.cv", on:false, commanded:false}, override:{target:20, high:23, until:now+2400}, high:23}),
           room("keuken","Keuken","Begane grond",0,false),
           room("slaap","Slaapkamer","Eerste verdieping",1,true),
           room("zolder","Zolder","Tweede verdieping",2,false,{hidden:true}) ] };

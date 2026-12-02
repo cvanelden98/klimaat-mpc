@@ -181,6 +181,18 @@ class Room:
                     out["sp"] = (lo + hi) / 2
             act = a.attributes.get("hvac_action")
             out["act"] = str(act) if act not in BAD else None
+            # some cloud integrations (AC Freedom / AUX) report "heating" for the whole heat mode.
+            # Clearly above the heat setpoint (or below the cool setpoint) an inverter is not
+            # running, so count it as idle; otherwise the passive model can never learn.
+            tref = _f(a.attributes.get("current_temperature"))
+            if tref is None:
+                tref = T
+            sp_ = out["sp"]
+            if tref is not None and sp_ is not None:
+                if out["act"] == "heating" and tref > sp_ + 1.0:
+                    out["act"] = "idle"
+                elif out["act"] == "cooling" and tref < sp_ - 1.0:
+                    out["act"] = "idle"
             out["attrs"] = a.attributes
         else:
             out["mode"] = None

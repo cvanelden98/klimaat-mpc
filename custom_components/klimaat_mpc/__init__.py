@@ -6,6 +6,7 @@ from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 
 from .const import DOMAIN, PANEL_COMPONENT, PANEL_STATIC, PANEL_URL, PLATFORMS, VERSION
 from .manager import KlimaatManager
@@ -52,7 +53,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await _register_panel(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
+    _remove_stale_devices(hass, entry, mgr)
     return True
+
+
+def _wanted_ids(entry: ConfigEntry, mgr: KlimaatManager) -> set[str]:
+    return {f"{entry.entry_id}_global"} | {
+        f"{entry.entry_id}_{r.area_id}" for r in mgr.rooms.values() if r.controllable
+    }
+
+
+def _remove_stale_devices(hass: HomeAssistant, entry: ConfigEntry, mgr: KlimaatManager) -> None:
+    """Drop devices (and their entities) of rooms that are no longer linked to an airco/CV."""
+    reg = dr.async_get(hass)
+    keep = _wanted_ids(entry, mgr)
+    for dev in dr.async_entries_for_config_entry(reg, entry.entry_id):
+        ids = {i[1] for i in dev.identifiers if i[0] == DOMAIN}
+        if ids and not ids & keep:
+            _LOGGER.info("Removing stale device %s", dev.name)
+            reg.async_update_device(dev.id, remove_config_entry_id=entry.entry_id)
+
+
+async def async_remove_config_entry_device(hass: HomeAssistant, entry: ConfigEntry, device: dr.DeviceEntry) -> bool:
+    """Allow deleting a room device in the UI once the room is no longer linked."""
+    mgr: KlimaatManager = entry.runtime_data
+    ids = {i[1] for i in device.identifiers if i[0] == DOMAIN}
+    return not ids & _wanted_ids(entry, mgr)
 
 
 async def _async_reload(hass: HomeAssistant, entry: ConfigEntry) -> None:

@@ -27,6 +27,7 @@ class KlimaatMpcPanel extends HTMLElement {
     this._tab = "overview";
     this._room = null;
     this._hours = 48;
+    this._offset = 0; // hours looked back from now (0 = live incl. forecast)
     this._detail = null;
     this._detailTs = 0;
     this._showHidden = false;
@@ -84,7 +85,7 @@ class KlimaatMpcPanel extends HTMLElement {
   async _loadDetail() {
     if (!this._hass || !this._room) return;
     try {
-      this._detail = await this._hass.callWS({ type: `${DOMAIN}/detail`, area_id: this._room, hours: this._hours });
+      this._detail = await this._hass.callWS({ type: `${DOMAIN}/detail`, area_id: this._room, hours: 168 });
       this._detailTs = Date.now();
       if (!this._editing) this._render();
     } catch (err) {
@@ -145,7 +146,11 @@ class KlimaatMpcPanel extends HTMLElement {
       this._setRoom(room, "room_mode", el.dataset.v);
       this._render();
     } else if (a === "hours") {
-      this._hours = Number(el.dataset.h); this._loadDetail(); this._render();
+      this._hours = Number(el.dataset.h); this._offset = 0; this._render();
+    } else if (a === "nav") {
+      const step = el.dataset.dir === "now" ? -Infinity : Number(el.dataset.dir) * this._hours;
+      this._offset = Math.max(0, Math.min(168 - this._hours, this._offset + step));
+      this._render();
     } else if (a === "show-hidden") {
       this._showHidden = !this._showHidden; this._render();
     } else if (a === "intro") {
@@ -393,6 +398,16 @@ class KlimaatMpcPanel extends HTMLElement {
     let html = `<div class="card toolbar-card">${sel}${hrs}</div>`;
     if (!det) return html + `<div class="card loading"><div class="spinner"></div>Gegevens laden…</div>`;
     this._charts = this._buildCharts(det, room);
+    const w = this._charts.win;
+    const first = det.history && det.history.length ? det.history[0][0] : null;
+    const canBack = this._offset + this._hours < 168 && first != null && first < w.start - 1800;
+    const fmtD = (t) => new Date(t * 1000).toLocaleString("nl-NL", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    html += `<div class="card navbar">
+      <button class="navb" data-act="nav" data-dir="1" ${canBack ? "" : "disabled"}>◀ Eerder</button>
+      <div class="navlbl"><b>${this._offset ? `${fmtD(w.start)} – ${fmtD(w.end)}` : `Afgelopen ${this._hours === 168 ? "7 dagen" : this._hours + " uur"} + komende 30 uur`}</b>
+        <small>${first == null ? "Nog geen geschiedenis opgeslagen." : `Geschiedenis beschikbaar vanaf ${fmtD(first)} (max. 7 dagen).`}</small></div>
+      ${this._offset ? `<button class="navb" data-act="nav" data-dir="-1">Later ▶</button><button class="navb" data-act="nav" data-dir="now">Nu</button>` : `<button class="navb" disabled>Later ▶</button>`}
+    </div>`;
     const p = det.plan;
     if (p) {
       const save = p.naive.energy - p.cost.energy;
@@ -404,7 +419,7 @@ class KlimaatMpcPanel extends HTMLElement {
       </div>`;
     }
     html += `<div class="card"><h3>Temperatuur & voorspelling</h3>
-      <p class="explain">Links van de stippellijn “nu” zie je wat er gebeurd is, rechts wat het model verwacht. Het groene vlak is waar de temperatuur hoort te liggen. Oranje stippel = verwachting met het plan van MPC, paars = als je niets verandert.</p>
+      <p class="explain">${this._offset ? "Je kijkt terug: dit is wat er gemeten is (kamer, doel, airco-instelling en buiten)." : "Links van de stippellijn “nu” zie je wat er gebeurd is, rechts wat het model verwacht. Het groene vlak is waar de temperatuur hoort te liggen. Oranje stippel = verwachting met het plan van MPC, paars = als je niets verandert."}</p>
       <div class="chart" data-chart="temp"></div>${this._legend(this._charts.temp)}</div>`;
     html += `<div class="card"><h3>Zon, verbruik & prijs</h3>
       <p class="explain">MPC probeert te verwarmen/koelen als de zon schijnt of stroom goedkoop is. Stippellijnen zijn verwachtingen.</p>
@@ -461,9 +476,30 @@ class KlimaatMpcPanel extends HTMLElement {
       if (p.cv.some((v) => v > 0)) energy.push({ name: "CV (gepland, °C/u)", color: COLORS.cv, width: 1.4, dash: "3 3", pts: p.t.map((t, i) => [t, p.cv[i]]), unit: "°C/u" });
     }
     const hum = col(2).length ? [{ name: "Vochtigheid", color: COLORS.hum, width: 1.8, pts: col(2), unit: "%" }] : null;
-    const t0 = Math.min(...[h.length ? h[0][0] : Infinity, p ? p.t[0] : Infinity]);
-    const t1 = p ? p.t[p.t.length - 1] : (h.length ? h[h.length - 1][0] : Date.now() / 1000);
-    return { temp: { series: temp, t0, t1 }, energy: { series: energy.filter((s) => s.pts.length), t0, t1 }, hum: hum ? { series: hum, t0, t1: Date.now() / 1000 } : null };
+    // visible window: the chosen period ending "now - offset"; when live, the forecast is appended
+    const now = Date.now() / 1000;
+    const end = now - this._offset * 3600;
+    const t0 = end - this._hours * 3600;
+    const t1 = this._offset === 0 && p ? Math.max(end, p.t[p.t.length - 1]) : end;
+    const clip = (pts) => {
+      // keep points inside the window, plus the last one before it so step lines start at the edge
+      const out = [];
+      let before = null;
+      for (const q of pts) {
+        if (q[0] < t0) before = q;
+        else if (q[0] <= t1) out.push(q);
+      }
+      if (before && before[1] != null) out.unshift([t0, before[1]]);
+      return out;
+    };
+    const win = (series) => series.map((s) => (s.band ? { ...s, lo: clip(s.lo), hi: clip(s.hi) } : { ...s, pts: clip(s.pts) }))
+      .filter((s) => (s.band ? s.lo.length : s.pts.length));
+    return {
+      win: { start: t0, end },
+      temp: { series: win(temp), t0, t1 },
+      energy: { series: win(energy), t0, t1 },
+      hum: hum ? { series: win(hum), t0, t1: end } : null,
+    };
   }
 
   _legend(c) {
@@ -808,6 +844,13 @@ h4 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color: var(
 .info { display:inline-grid; place-items:center; width:15px; height:15px; border-radius:50%; background: var(--soft2); font-size:10px; font-style:italic; font-weight:700; margin-left:4px; cursor:help; }
 /* analysis */
 .toolbar-card { display:flex; gap:12px; align-items:center; flex-wrap:wrap; justify-content:space-between; }
+.navbar { display:flex; gap:8px; align-items:center; padding:10px 12px; }
+.navlbl { flex:1; text-align:center; display:flex; flex-direction:column; gap:2px; min-width:0; }
+.navlbl b { font-size:13px; font-weight:600; }
+.navlbl small { font-size:11px; color: var(--secondary-text-color); }
+.navb { border:1px solid var(--line); background: var(--soft); color: var(--primary-text-color); font:inherit; font-size:12px; padding:6px 10px; border-radius:999px; cursor:pointer; white-space:nowrap; }
+.navb:hover:not([disabled]) { background: var(--soft2); }
+.navb[disabled] { opacity:.4; cursor:default; }
 .room-sel { font-size:15px; padding:8px 12px; min-width:220px; }
 .kpis { display:grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap:12px; margin-bottom:14px; }
 .kpi { background: var(--card-background-color, #fff); border:1px solid var(--line); border-radius: var(--radius); padding:14px 16px; }

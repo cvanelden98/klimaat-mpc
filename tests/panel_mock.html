@@ -24,7 +24,7 @@ const data = { version:"0.1.0", ts:now, status:"observeren · 2 kamer(s)", setti
           room("slaap","Slaapkamer","Eerste verdieping",1,true),
           room("zolder","Zolder","Tweede verdieping",2,false,{hidden:true}) ] };
 // detail
-const hist = []; for (let t = now - 48*3600; t <= now; t += 300) { const h = new Date(t*1000).getHours(); const day = h>=7 && h<22.5;
+const hist = []; for (let t = now - 120*3600; t <= now; t += 300) { const h = new Date(t*1000).getHours(); const day = h>=7 && h<22.5;
   hist.push([t, 20 + (day?1:-1)*0.8 + Math.sin(t/7000)*0.2, 50+Math.sin(t/20000)*6, 4+3*Math.sin((t/86400-0.375)*2*Math.PI), day?19.5:16.5, day?21:18, day?21:19, day?1:0, 0, Math.max(0, 2.5*Math.sin((h-8)/8*Math.PI)), 0.22+(h>=17&&h<21?0.1:0), day?0.5:0.1]); }
 const tt = [], T=[], bl=[], te=[], lo=[], hi=[], to=[], pv=[], pr=[], el=[], cv=[];
 for (let k=0;k<120;k++){ const t=now+k*900; const h=new Date(t*1000).getHours()+new Date(t*1000).getMinutes()/60; const day=h>=7&&h<22.5;

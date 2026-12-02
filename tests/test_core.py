@@ -169,6 +169,12 @@ def run() -> None:
     first = res_o["events"][0]
     print("override first event:", first["key"], first["teff"])
     assert first["key"].startswith("ovr:") and abs(first["teff"] - 23.0) < 0.01, "override ignored when locked"
+
+    # regression: a cool-only room never "cools to the night temperature" (winter night/away -> up to cool_max)
+    res_c = optimise(dict(prob, room_mode="cool", has_cv=False))
+    sb_ev = [e for e in res_c["events"] if e["key"].startswith("sb:") and e["sp"] is not None]
+    print("cool room setback events:", [(e["key"], e["teff"], e["mode"]) for e in sb_ev])
+    assert all(e["teff"] >= 21.5 and e["mode"] == "cool" for e in sb_ev), "cool room cools to night temp"
     print("ALL CHECKS PASSED")
 
 

@@ -56,6 +56,9 @@ def _segment_setup(prob: dict[str, Any], seg: dict[str, Any]) -> dict[str, Any]:
     """Options (teff, mode) + CV behaviour for one segment."""
     regime = _regime(prob, seg)
     rm = prob["room_mode"]
+    # a heat-only / cool-only room never uses the opposite setback level
+    # (cool room at night/away: may get warm up to cool_max, never "cool to the night temperature")
+    sreg = rm if rm in ("heat", "cool") else regime
     has_airco = prob["has_airco"]
     has_cv = prob["has_cv"]
     strat = prob["cv_strategy"]
@@ -77,7 +80,7 @@ def _segment_setup(prob: dict[str, Any], seg: dict[str, Any]) -> dict[str, Any]:
         mode = rm
         if prob["setback_mode"] == "regime" and rm == "auto":
             mode = regime
-        if regime == "heat":
+        if sreg == "heat":
             base = seg["low"]
             lv = [base + i for i in (0.0, 1.0, 2.0) if base + i <= seg.get("day", base + 3) - 0.5] or [base]
         else:
@@ -87,7 +90,7 @@ def _segment_setup(prob: dict[str, Any], seg: dict[str, Any]) -> dict[str, Any]:
         if prob["setback_mode"] == "optimal":
             opts.append((None, "off"))
     else:  # vacation
-        opts = [((seg["low"] if regime == "heat" else seg["high"]), rm), (None, "off")]
+        opts = [((seg["low"] if sreg == "heat" else seg["high"]), rm), (None, "off")]
     if not has_cv or rm in ("cool", "off") or (strat == "off" and has_airco):
         cvm = 0
     elif cv_primary:

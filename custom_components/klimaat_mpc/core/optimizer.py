@@ -98,6 +98,9 @@ def _segment_setup(prob: dict[str, Any], seg: dict[str, Any]) -> dict[str, Any]:
             opts = [(seg["high"], vmode), (None, "off")]
         else:  # no cooling during vacation
             opts = [(None, "off")]
+    if rm == "cool" and kind != "vacation" and opts and opts[0][0] is not None:
+        # cool-only room (e.g. bedroom): "off" first, so it stays off whenever no cooling is needed (winter)
+        opts = [(None, "off")] + opts
     if not has_cv or rm in ("cool", "off") or (strat == "off" and has_airco):
         cvm = 0
     elif cv_primary:

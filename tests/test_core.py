@@ -175,6 +175,13 @@ def run() -> None:
     sb_ev = [e for e in res_c["events"] if e["key"].startswith("sb:") and e["sp"] is not None]
     print("cool room setback events:", [(e["key"], e["teff"], e["mode"]) for e in sb_ev])
     assert all(e["teff"] >= 21.5 and e["mode"] == "cool" for e in sb_ev), "cool room cools to night temp"
+    # winter: a cool-only room keeps the airco off
+    print("cool room winter events:", [(e["key"].split(":")[0], e["mode"]) for e in res_c["events"]])
+    assert all(e["mode"] == "off" for e in res_c["events"]), "cool room runs the airco in winter"
+    # summer: it does cool during the comfort period
+    res_s = optimise(dict(prob, room_mode="cool", has_cv=False, tout=[27.0] * n, T0=26.0))
+    print("cool room summer events:", [(e["key"].split(":")[0], e["teff"], e["mode"]) for e in res_s["events"]])
+    assert any(e["mode"] == "cool" and e["teff"] <= 21.5 for e in res_s["events"]), "cool room never cools in summer"
 
     # vacation with a return date: vacation segment, then the normal schedule; warm up in time
     ret = now + timedelta(hours=10)  # 04:00 + 10 h = 14:00, inside the day period

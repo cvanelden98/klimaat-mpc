@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.3.3"
+VERSION = "0.4.0"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -69,6 +69,8 @@ DEFAULT_ROOM = {
     "control": True,
     "day_temp": 21.0,
     "night_temp": 18.0,
+    # upper limit during the day: above this an "auto" room switches the airco to cooling
+    "day_cool": 23.0,
     "cool_max": 26.0,
     "comfort_tol": 0.3,
     "weekday_start": "07:00",

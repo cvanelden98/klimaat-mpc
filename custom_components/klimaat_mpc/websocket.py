@@ -58,6 +58,7 @@ def async_register_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_set_global)
     websocket_api.async_register_command(hass, ws_set_room)
     websocket_api.async_register_command(hass, ws_reset)
+    websocket_api.async_register_command(hass, ws_cancel_override)
 
 
 @websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/subscribe"})
@@ -166,3 +167,16 @@ def _coerce(default: Any, value: Any) -> Any:
     if isinstance(default, str):
         return str(value)
     return value
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/cancel_override", vol.Required("area_id"): str})
+@websocket_api.async_response
+async def ws_cancel_override(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
+                             msg: dict[str, Any]) -> None:
+    mgr = _mgr(hass)
+    room = mgr.rooms.get(msg["area_id"]) if mgr else None
+    if room is None:
+        connection.send_error(msg["id"], "not_found", "onbekende kamer")
+        return
+    await mgr.async_cancel_override(room)
+    connection.send_result(msg["id"], {})

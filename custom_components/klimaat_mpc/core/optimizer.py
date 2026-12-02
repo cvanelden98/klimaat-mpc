@@ -40,8 +40,8 @@ def _regime(prob: dict[str, Any], seg: dict[str, Any]) -> str:
     if cnt == 0:
         return "heat"
     teq /= cnt
-    if seg["kind"] == "occupied":
-        return "cool" if teq > seg["target"] + 1.0 else "heat"
+    # "auto" room: the airco heats to the lower limit and only switches to cooling when the room
+    # would drift above the upper limit by itself (sun, visitors, summer)
     return "cool" if teq > seg["high"] - 1.0 else "heat"
 
 
@@ -72,14 +72,20 @@ def _segment_setup(prob: dict[str, Any], seg: dict[str, Any]) -> dict[str, Any]:
     if rm == "off" or not has_airco or cv_primary:
         opts: list[tuple[float | None, str]] = [(None, "off")]
     elif kind == "occupied":
-        t = seg["target"]
-        opts = [(t, rm), (t - 0.5, rm), (t + 0.5, rm)]
+        # the airco always gets an explicit heat or cool mode, never its own "auto"
+        if rm == "auto" and regime == "cool":
+            t, amode = seg["high"], "cool"
+        else:
+            t, amode = seg["target"], (rm if rm in ("heat", "cool") else "heat")
+        if rm == "auto" and amode == "cool":
+            # the upper limit is a maximum: cool to it or a little below, never above
+            opts = [(t, amode), (t - 0.5, amode)]
+        else:
+            opts = [(t, amode), (t - 0.5, amode), (t + 0.5, amode)]
         if seg.get("no_shift"):
-            opts = [(t, rm)]
+            opts = [(t, amode)]
     elif kind == "setback":
-        mode = rm
-        if prob["setback_mode"] == "regime" and rm == "auto":
-            mode = regime
+        mode = rm if rm in ("heat", "cool") else regime
         if sreg == "heat":
             base = seg["low"]
             lv = [base + i for i in (0.0, 1.0, 2.0) if base + i <= seg.get("day", base + 3) - 0.5] or [base]
@@ -126,7 +132,7 @@ def _comfort_arrays(prob: dict[str, Any]) -> tuple[list[float], list[float], lis
         for k in range(s, e):
             if seg["kind"] == "occupied":
                 lo[k] = seg["target"] - tol
-                hi[k] = seg["target"] + tol + 0.5
+                hi[k] = (seg["high"] if prob["room_mode"] == "auto" else seg["target"] + tol) + 0.5
                 w[k] = cw
             elif seg["kind"] == "setback":
                 lo[k] = seg["low"]  # night/away temperature is a hard minimum

@@ -62,10 +62,13 @@ def build_segments(
     day = float(rs.get("day_temp", 21.0))
     night = float(rs.get("night_temp", 18.0))
     cool_max = float(rs.get("cool_max", 26.0))
+    day_cool = max(day + 0.5, float(rs.get("day_cool", 23.0)))
 
-    def occ(key: str, s: int, e: int, target: float, **extra) -> dict[str, Any]:
+    def occ(key: str, s: int, e: int, target: float, high: float | None = None, **extra) -> dict[str, Any]:
+        # high = upper comfort limit ("houd tussen target en high"); an auto room only cools above it
+        hi = max(target + 0.5, float(high if high is not None else day_cool))
         d = {"key": key, "kind": "occupied", "start": s, "end": e, "target": target,
-             "low": target, "high": target, "day": target}
+             "low": target, "high": hi, "day": target}
         d.update(extra)
         return d
 
@@ -93,7 +96,7 @@ def build_segments(
     if override and override.get("until", 0) > t0:
         end = min(n, max(1, idx(override["until"])))
         segs.append(occ(f"ovr:{int(override['start'])}", 0, end, float(override["target"]),
-                        no_shift=True, label="handmatige override"))
+                        override.get("high"), no_shift=True, label="handmatige override"))
         sched_from = end
         if sched_from >= n:
             return segs

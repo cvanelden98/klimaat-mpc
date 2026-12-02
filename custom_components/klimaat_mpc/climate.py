@@ -2,7 +2,10 @@
 
 Modes: Uit / Verwarmen / Koelen / Automatisch (+ fan speed, swing and fan mode mirrored from
 the airco, so HomeKit shows the same controls as the airco itself).
-A temperature set here acts as an override for `override_minutes` (default 60).
+Automatisch = HA heat_cool: HomeKit shows "houd tussen <laag> en <hoog>". The airco itself only
+ever gets heat (to the lower limit) or cool (when the room gets warmer than the upper limit).
+A temperature or range set here acts as an override for `override_minutes` (default 60);
+the switch "Override" (switch.klimaat_<kamer>_override) cancels it.
 """
 from __future__ import annotations
 
@@ -15,6 +18,7 @@ from homeassistant.components.climate import (
     HVACMode,
 )
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.components.climate import ATTR_TARGET_TEMP_HIGH, ATTR_TARGET_TEMP_LOW
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -23,7 +27,7 @@ from homeassistant.helpers.event import async_track_state_change_event
 from .entity import KlimaatEntity, controlled_rooms
 from .manager import KlimaatManager, Room, _airco_mode
 
-MODE_TO_HA = {"auto": HVACMode.AUTO, "heat": HVACMode.HEAT, "cool": HVACMode.COOL, "off": HVACMode.OFF}
+MODE_TO_HA = {"auto": HVACMode.HEAT_COOL, "heat": HVACMode.HEAT, "cool": HVACMode.COOL, "off": HVACMode.OFF}
 HA_TO_MODE = {HVACMode.AUTO: "auto", HVACMode.HEAT_COOL: "auto", HVACMode.HEAT: "heat",
               HVACMode.COOL: "cool", HVACMode.OFF: "off"}
 
@@ -67,6 +71,8 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
     @property
     def supported_features(self) -> ClimateEntityFeature:
         f = ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.TURN_OFF | ClimateEntityFeature.TURN_ON
+        if self.room.airco:
+            f |= ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
         a = self._airco
         if a is not None:
             if a.attributes.get("fan_modes"):
@@ -81,7 +87,7 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
     def hvac_modes(self) -> list[HVACMode]:
         if not self.room.airco:
             return [HVACMode.OFF, HVACMode.HEAT]
-        modes = [HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL, HVACMode.AUTO]
+        modes = [HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL, HVACMode.HEAT_COOL]
         a = self._airco
         if a is not None:
             avail = a.attributes.get("hvac_modes") or []
@@ -106,7 +112,7 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
         mode = self.room.settings.get("room_mode", "auto")
         if not self.room.airco and mode == "auto":
             return HVACMode.HEAT
-        return MODE_TO_HA.get(mode, HVACMode.AUTO)
+        return MODE_TO_HA.get(mode, HVACMode.HEAT_COOL)
 
     @property
     def hvac_action(self) -> HVACAction | None:
@@ -138,6 +144,19 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
             t = a.attributes.get("temperature") if a is not None else None
             return float(t) if t is not None else (self.room.now or {}).get("sp")
         return self.room.target_now()
+
+    @property
+    def target_temperature_low(self) -> float | None:
+        if not self._active or not self.room.airco:
+            return None
+        return self.room.target_now()
+
+    @property
+    def target_temperature_high(self) -> float | None:
+        if not self._active or not self.room.airco:
+            return None
+        hi = self.room.high_now()
+        return hi if hi is not None else self.max_temp
 
     @property
     def min_temp(self) -> float:
@@ -187,6 +206,7 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
             "airco_setpoint_advies": r.locked.get("sp") if r.locked else None,
             "reden": now.get("reason"),
             "override_tot": r.override["until"] if r.override else None,
+            "bovengrens": r.high_now(),
             "handmatige_pauze_tot": r.manual_until or None,
             "cv_aan": r.cv_on,
         }
@@ -200,8 +220,12 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
         mode = kwargs.get("hvac_mode")
         if mode is not None:
             await self.async_set_hvac_mode(mode)
+        lo, hi = kwargs.get(ATTR_TARGET_TEMP_LOW), kwargs.get(ATTR_TARGET_TEMP_HIGH)
         t = kwargs.get(ATTR_TEMPERATURE)
-        if t is not None:
+        if lo is not None or hi is not None:
+            await self.mgr.async_user_set_range(self.room, float(lo) if lo is not None else None,
+                                                float(hi) if hi is not None else None)
+        elif t is not None:
             await self.mgr.async_user_set_temperature(self.room, float(t))
         self.async_write_ha_state()
 
@@ -221,7 +245,7 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
         self.async_write_ha_state()
 
     async def async_turn_on(self) -> None:
-        await self.async_set_hvac_mode(HVACMode.AUTO if self.room.airco else HVACMode.HEAT)
+        await self.async_set_hvac_mode(HVACMode.HEAT_COOL if self.room.airco else HVACMode.HEAT)
 
     async def async_turn_off(self) -> None:
         await self.async_set_hvac_mode(HVACMode.OFF)

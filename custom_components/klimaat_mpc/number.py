@@ -19,6 +19,8 @@ ROOM_NUMBERS = [
     # key, name, min, max, step, unit, icon, config?, airco_only, cv_only
     ("day_temp", "Dagtemperatuur", 12, 28, 0.5, C, "mdi:white-balance-sunny", False, False, False),
     ("night_temp", "Nacht-/afwezigtemperatuur", 10, 24, 0.5, C, "mdi:weather-night", False, False, False),
+    ("day_cool", "Bovengrens overdag (koelen vanaf)", 20, 30, 0.5, C, "mdi:thermometer-chevron-up",
+     False, True, False),
     ("cool_max", "Max. temperatuur nacht/afwezig (koelen)", 22, 32, 0.5, C, "mdi:snowflake-thermometer",
      False, True, False),
     ("cv_primary_below", "CV primair onder buitentemperatuur", -25, 10, 0.5, C, "mdi:radiator", True, False, True),

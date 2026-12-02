@@ -14,14 +14,19 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
   tijd ertussen). Standaard ±2 wijzigingen per dag.
 - **Teruglevering met datum**: de waarde van teruggeleverde stroom wisselt automatisch op een
   datum (bijv. einde saldering 1-1-2027: daarna vergoeding min terugleverkosten).
-- **Airco blijft op auto**; de MPC kiest alleen de juiste instelling.
+- **Airco alleen op verwarmen of koelen**, nooit op de eigen auto-stand. Een kamer op *Automatisch*
+  heeft een bereik (bijv. 21–23 °C): de airco verwarmt tot de ondergrens en schakelt pas naar koelen
+  als het warmer wordt dan de bovengrens (bezoek, zon), en terug naar verwarmen als het weer onder de
+  ondergrens zakt.
 - **CV springt bij** als de airco op vol vermogen draait en de kamer toch niet warmer wordt, of wordt
   primair onder een in te stellen buitentemperatuur. De CV mag vrij schakelen.
 - **Zonne-buffer**: bij verwacht zonne-overschot mag de MPC (max. één keer per dag) de kamer iets
   extra opwarmen/koelen om eigen stroom op te slaan in de woning.
-- **HomeKit-klaar**: per kamer een `climate`-entiteit met Uit / Verwarmen / Koelen / Automatisch,
-  ventilatorsnelheid, zwenken en ventilatormodus (gespiegeld van de airco), vochtigheid. Een
-  temperatuur instellen vanuit HomeKit = override van 1 uur (instelbaar).
+- **HomeKit-klaar**: per kamer een `climate`-entiteit met Uit / Verwarmen / Koelen / Automatisch
+  ("houd tussen 21 en 23"), ventilatorsnelheid, zwenken en ventilatormodus (gespiegeld van de airco),
+  vochtigheid. Een temperatuur of bereik instellen vanuit HomeKit = override van 1 uur (instelbaar).
+  Annuleren kan met de schakelaar *Override* van de kamer (ook in HomeKit) of met *✕ annuleren* op
+  het dashboard; daarna gaat de ventilator terug naar automatisch.
 - **Observeermodus** (standaard): alles wordt berekend en geleerd, en in het logboek staat wat de
   MPC *zou* doen. Met één knop (*Actief regelen*) neemt hij het over.
 - **Dashboard** in de zijbalk (*Klimaat*): overzicht per verdieping, analyse met grafieken
@@ -52,9 +57,11 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
    HA-ruimtes en zijn gesorteerd op verdieping. Kamers zonder airco/CV worden alleen uitgelezen.
 
 ### HomeKit
-Neem in je HomeKit Bridge de entiteiten `climate.klimaat_<kamer>` op (en niet de airco zelf).
-Ventilatorsnelheid, zwenken en de automatische ventilatorstand verschijnen automatisch als de airco
-ze ondersteunt.
+Neem in je HomeKit Bridge de entiteiten `climate.klimaat_<kamer>` en `switch.klimaat_<kamer>_override`
+op (en niet de airco zelf). Ventilatorsnelheid, zwenken en de automatische ventilatorstand verschijnen
+automatisch als de airco ze ondersteunt (zwenken en ventilatormodus staan onder het tandwiel).
+Na een update met nieuwe functies onthoudt de Woning-app soms de oude knoppen: voer dan in HA de
+actie `homekit.reset_accessory` uit voor `climate.klimaat_<kamer>`.
 
 ## Hoe het leert
 
@@ -76,7 +83,8 @@ of als je een vermogensmeter van de airco koppelt. Zonder één van beide kan he
 de airco echt draait.
 
 ## Entiteiten per kamer
-`climate` (HomeKit), dag-/nacht-/max-temperatuur, dagschema werkdag/weekend (`time`),
+`climate` (HomeKit), *Override* (schakelaar; uitzetten = annuleren), dag-/nacht-temperatuur,
+bovengrens overdag, max. temperatuur nacht/afwezig, dagschema werkdag/weekend (`time`),
 CV-strategie, gedrag nacht/afwezig, *Meeregelen*, sensoren voor doel, MPC-airco-instelling,
 voorspelling 1 u/3 u, volgende actie (+ tijd), reden, voorspelfout, geleerde offset, afkoeling,
 gepland verbruik.

@@ -16,9 +16,9 @@ CV_LABELS = {
     "assist_primary": "Bijspringen + primair onder drempel",
 }
 SETBACK_LABELS = {
-    "auto": "Airco blijft op auto",
+    "auto": "Airco blijft aan (verwarmen of koelen)",
     "optimal": "MPC mag airco uitzetten",
-    "regime": "Alleen verwarmen of koelen (seizoen)",
+    "regime": "Airco blijft aan (seizoen)",
 }
 
 

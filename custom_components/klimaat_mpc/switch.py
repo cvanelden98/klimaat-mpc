@@ -1,4 +1,4 @@
-"""Switches: active control (observe <-> act), vacation mode, per-room participation."""
+"""Switches: active control (observe <-> act), vacation mode, per-room participation and override."""
 from __future__ import annotations
 
 from typing import Any
@@ -21,6 +21,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
     ]
     for room in controlled_rooms(mgr):
         ents.append(RoomSwitch(mgr, room, "control", "Meeregelen", "mdi:thermostat-auto"))
+        ents.append(OverrideSwitch(mgr, room))
     add(ents)
 
 
@@ -56,3 +57,42 @@ class RoomSwitch(KlimaatEntity, SwitchEntity):
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self.mgr.set_room(self.room.area_id, self._key, False)
+
+
+class OverrideSwitch(KlimaatEntity, SwitchEntity):
+    """On while a HomeKit override or manual pause runs; turning it off cancels it.
+
+    Turning it on starts an override at the current temperature (so HomeKit can also use it
+    as "keep it like this for a while").
+    """
+
+    _attr_name = "Override"
+    _attr_icon = "mdi:hand-back-right"
+
+    def __init__(self, mgr: KlimaatManager, room: Room) -> None:
+        super().__init__(mgr, room, "override")
+
+    @property
+    def is_on(self) -> bool:
+        return self.room.override_active()
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        r = self.room
+        until = None
+        if r.override:
+            until = r.override["until"]
+        elif r.manual_until:
+            until = r.manual_until
+        return {"tot": until, "doel": r.override["target"] if r.override else None,
+                "bovengrens": r.override.get("high") if r.override else None}
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        if self.room.override_active():
+            return
+        t = self.room.target_now()
+        if t is not None:
+            await self.mgr.async_user_set_temperature(self.room, t)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.mgr.async_cancel_override(self.room)

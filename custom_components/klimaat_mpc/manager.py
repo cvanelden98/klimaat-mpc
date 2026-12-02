@@ -123,6 +123,7 @@ class Room:
         self.last_cmd: dict[str, Any] = {}
         self.manual_until = 0.0
         self.emerg_since: float | None = None
+        self.switch_since: float | None = None
         self.last_emergency = 0.0
         self.cv_on = False
         self.cv_assist_since: float | None = None
@@ -229,6 +230,29 @@ class Room:
                 return float(self.mgr.settings["vacation_temp"])
             return float(self.settings["night_temp"])
         return float(self.settings["day_temp"])
+
+    def high_now(self) -> float | None:
+        """Upper comfort limit right now ("houd tussen target_now en high_now")."""
+        rs = self.settings
+        day_cool = max(float(rs["day_temp"]) + 0.5, float(rs.get("day_cool", 23.0)))
+        if self.mgr.vacation_active() and (self.locked or {}).get("kind") in (None, "vacation"):
+            gs = self.mgr.settings
+            return float(gs["vacation_cool_max"]) if gs.get("vacation_cool") else None
+        if self.override and self.override["until"] > time.time():
+            hi = self.override.get("high")
+            return float(hi) if hi is not None else max(float(self.override["target"]) + 0.5, day_cool)
+        if self.locked:
+            kind = self.locked.get("kind")
+            if kind == "occupied":
+                return float(self.locked.get("high") or day_cool)
+            if kind == "vacation":
+                return None
+            return float(rs["cool_max"])
+        return day_cool
+
+    def override_active(self) -> bool:
+        now = time.time()
+        return bool((self.override and self.override["until"] > now) or self.manual_until > now)
 
     def add_log(self, text: str, applied: bool, kind: str = "info") -> None:
         self.log.append({"ts": time.time(), "text": text, "applied": applied, "kind": kind})
@@ -475,7 +499,7 @@ class KlimaatManager:
         room.settings[key] = value
         if key == "hidden":
             room.settings["hidden_set"] = True  # explicit choice beats the automatic default
-        if key in ("day_temp", "night_temp", "cool_max", "room_mode", "setback_mode", "cv_strategy"):
+        if key in ("day_temp", "night_temp", "day_cool", "cool_max", "room_mode", "setback_mode", "cv_strategy"):
             # user changed what the current segment means: re-apply once
             room.locked = None
         room.replan = True
@@ -499,15 +523,63 @@ class KlimaatManager:
             await self._airco_call(room, sp=temp, mode=None, force=True)
             room.add_log(f"Doorgegeven aan airco: {temp:.1f} °C (observeermodus)", True, "user")
             return
+        await self._start_override(room, float(temp), None)
+
+    async def async_user_set_range(self, room: Room, low: float | None, high: float | None) -> None:
+        """HomeKit "houd tussen low en high" (auto room)."""
+        if low is None:
+            low = room.target_now() or float(room.settings["day_temp"])
+        if high is not None and high < low + 0.5:
+            high = low + 0.5
+        if not self.settings["active_control"]:
+            await self._airco_call(room, sp=low, mode=None, force=True)
+            room.add_log(f"Doorgegeven aan airco: {low:.1f} °C (observeermodus)", True, "user")
+            return
+        await self._start_override(room, float(low), float(high) if high is not None else None)
+
+    async def _start_override(self, room: Room, target: float, high: float | None) -> None:
         now = time.time()
-        room.override = {"target": float(temp), "start": now,
+        room.override = {"target": target, "high": high, "start": now,
                          "until": now + 60 * float(self.settings["override_minutes"])}
         room.manual_until = 0
         room.replan = True
-        room.add_log(f"Override {temp:.1f} °C tot "
+        rng = f"{target:.1f}–{high:.1f}" if high is not None else f"{target:.1f}"
+        room.add_log(f"Override {rng} °C tot "
                      f"{dt_util.as_local(dt_util.utc_from_timestamp(room.override['until'])).strftime('%H:%M')}",
                      True, "user")
+        self.notify()
         await self._tick(None)
+
+    async def async_cancel_override(self, room: Room) -> None:
+        """Stop a HomeKit override or a manual pause now: back to the schedule."""
+        had = room.override_active()
+        room.override = None
+        room.manual_until = 0
+        room.locked = None  # re-apply the current schedule setting to the airco
+        room.replan = True
+        if had:
+            room.add_log("Override geannuleerd: terug naar schema", True, "user")
+            await self._reset_fan(room)
+        self.notify()
+        await self._tick(None)
+
+    async def _reset_fan(self, room: Room) -> None:
+        """After an override the fan speed goes back to the airco's automatic setting."""
+        if not room.airco or not self.settings["active_control"] or not room.settings.get("control", True):
+            return
+        a = self.hass.states.get(room.airco)
+        if a is None or a.state in BAD:
+            return
+        modes = list(a.attributes.get("fan_modes") or [])
+        auto = next((m for m in modes if str(m).lower() in ("auto", "automatic", "automatisch")), None)
+        if auto is None or a.attributes.get("fan_mode") == auto:
+            return
+        try:
+            await self.hass.services.async_call("climate", "set_fan_mode",
+                                                {"entity_id": room.airco, "fan_mode": auto}, blocking=True)
+            room.add_log("Ventilator terug op automatisch", True, "info")
+        except Exception as err:  # noqa: BLE001
+            room.add_log(f"Ventilator terugzetten mislukt: {err}", False, "error")
 
     async def async_user_set_mode(self, room: Room, mode: str) -> None:
         if not self.settings["active_control"]:
@@ -576,6 +648,7 @@ class KlimaatManager:
                 room.override = None
                 room.replan = True
                 room.add_log("Override verlopen, terug naar schema", False, "info")
+                await self._reset_fan(room)
             if room.replan or now_ts - room.plan_ts > STEP_S:
                 await self._plan_room(room, now, g, r)
             await self._control_room(room, r, now_ts)
@@ -925,6 +998,7 @@ class KlimaatManager:
             room.locked = None
             lk = None
             room.add_log("Handmatige pauze voorbij: plan wordt weer gevolgd", False, "info")
+            await self._reset_fan(room)
         paused = room.manual_until > now_ts
 
         # --- segment transitions (the only planned moments the airco is touched)
@@ -935,7 +1009,8 @@ class KlimaatManager:
             room.locked = {
                 "key": ev["key"], "kind": ev["kind"], "teff": ev.get("base", ev["teff"]), "mode": ev["mode"],
                 "boost": ev.get("boost") or 0.0, "boost_end": ev.get("boost_end"),
-                "target": seg["target"] if seg else None, "ts": now_ts,
+                "target": seg["target"] if seg else None,
+                "high": seg.get("high") if seg else None, "ts": now_ts,
             }
             sp = room.round_sp(ev["sp"]) if ev.get("sp") is not None else None
             room.locked["sp"] = sp
@@ -972,6 +1047,8 @@ class KlimaatManager:
         return f"{when} {core} — {ev['reason']}"
 
     async def _emergency(self, room: Room, r: dict[str, Any], now_ts: float, active: bool) -> None:
+        if await self._regime_switch(room, r, now_ts, active):
+            return
         lk = room.locked
         rs = room.settings
         hyst = float(rs["emergency_hyst"])
@@ -1027,6 +1104,52 @@ class KlimaatManager:
         else:
             room.add_log("Zou corrigeren: " + txt, False, "emergency")
         room.replan = True
+
+    async def _regime_switch(self, room: Room, r: dict[str, Any], now_ts: float, active: bool) -> bool:
+        """Auto room ("houd tussen low en high"): the airco is on heat OR cool, never on its own auto.
+
+        Heating and the room gets warmer than the upper limit (visitors, sun) -> cool to the upper
+        limit. Cooling and the room drops below the lower limit -> back to heating.
+        """
+        lk = room.locked
+        if room.settings.get("room_mode") != "auto" or not lk or lk.get("mode") == "off":
+            room.switch_since = None
+            return False
+        cur = r["mode"] if r["mode"] in ("heat", "cool") else lk.get("mode")
+        T = r["T"]
+        low = room.target_now()
+        high = room.high_now()
+        want = None
+        if cur == "heat" and high is not None and T > high + 0.5:
+            want, teff = "cool", high
+        elif cur == "cool" and low is not None and T < low - 0.3:
+            want, teff = "heat", low
+        if want is None:
+            room.switch_since = None
+            return False
+        if room.switch_since is None:
+            room.switch_since = now_ts
+            return True
+        if now_ts - room.switch_since < 1200:
+            return True  # must persist 20 min (door open, cooking ...)
+        if now_ts - room.last_emergency < 60 * min(60.0, float(room.settings["emergency_interval"])):
+            return True
+        To = r.get("To") or (self.global_now.get("To") or 10.0)
+        sp = room.round_sp(room.model.offset.setpoint_for(teff, To, want))
+        lk.update({"mode": want, "teff": teff, "sp": sp, "boost": 0.0, "boost_end": None})
+        room.last_emergency = now_ts
+        room.switch_since = None
+        room.emerg_since = None
+        txt = (f"Kamer {T:.1f} °C is {'warmer dan ' + format(high, '.1f') if want == 'cool' else 'kouder dan ' + format(low, '.1f')}"
+               f" °C → airco {'koelen' if want == 'cool' else 'verwarmen'} {sp:.1f} °C")
+        if active:
+            if await self._airco_call(room, sp=sp, mode=want):
+                room.changes.append(now_ts)
+            room.add_log(txt, True, "emergency")
+        else:
+            room.add_log("Zou wisselen: " + txt, False, "emergency")
+        room.replan = True
+        return True
 
     async def _control_cv(self, room: Room, r: dict[str, Any], now_ts: float, active: bool) -> None:
         rs = room.settings
@@ -1102,6 +1225,11 @@ class KlimaatManager:
         if a is None or a.state in BAD:
             room.add_log("Airco niet beschikbaar", False, "error")
             return False
+        if mode == "auto" and not force:
+            # the airco itself only ever gets heat or cool (its own auto mode is unpredictable)
+            T = (room.now or {}).get("T")
+            ref = sp if sp is not None else _f(a.attributes.get(ATTR_TEMPERATURE))
+            mode = "cool" if (T is not None and ref is not None and T > ref + 1.0) else "heat"
         hmode = self._mode_for(room, mode) if mode else None
         if mode and mode not in ("auto", "heat", "cool", "off") and not force:
             hmode = None
@@ -1194,6 +1322,7 @@ class KlimaatManager:
             } if room.airco else None,
             "cv": {"entity": room.cv, "on": bool(r.get("cv")), "commanded": room.cv_on} if room.cv else None,
             "target": room.target_now() if room.controllable else None,
+            "high": room.high_now() if room.controllable and room.airco else None,
             "locked": room.locked,
             "override": room.override if room.override and room.override["until"] > time.time() else None,
             "manual_until": room.manual_until or None,

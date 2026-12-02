@@ -99,6 +99,7 @@ def run(days_learn=10, days_ctrl=4):
             if new_sp != airco_sp or due["mode"] != airco_mode:
                 changes.append((now.strftime("%a %H:%M"), new_sp, due["reason"]))
             airco_sp, airco_mode = new_sp, due["mode"]
+            assert airco_mode != "auto", "airco set to its own auto mode"
         to, cl = weather(now)
         _, g3n = irradiance(LAT, LON, now, cl)
         te = None if airco_sp is None else true_achieved(airco_sp, to)
@@ -125,7 +126,7 @@ def run(days_learn=10, days_ctrl=4):
     print("airco changes during %d days: %d (%.1f per day)" % (days_ctrl, len(changes), len(changes) / days_ctrl))
     for c in changes:
         print("   ", c)
-    print("coldest at 07:00: %.2f (target 21, tolerance 20.7)" % worst_morning)
+    print("coldest at 07:00: %.2f (target 21, must stay above 20.3)" % worst_morning)
     print("time below 20.6 during day: %.1f%%" % (100 * cold_minutes_day / max(1, day_minutes)))
     assert len(changes) / days_ctrl <= 4, "too many airco changes"
     assert worst_morning > 20.3, "pre-heat too late"

@@ -2,7 +2,7 @@
 const DOMAIN = "klimaat_mpc";
 const MODE_LABEL = { auto: "Automatisch", heat: "Verwarmen", cool: "Koelen", off: "Uit" };
 const MODE_SHORT = [["auto", "Auto", "⟳"], ["heat", "Warm", "🔥"], ["cool", "Koel", "❄"], ["off", "Uit", "⏻"]];
-const SETBACK_LABEL = { auto: "Airco blijft op auto", optimal: "MPC mag airco uitzetten", regime: "Alleen verwarmen/koelen (seizoen)" };
+const SETBACK_LABEL = { auto: "Airco blijft aan (verwarmen of koelen)", optimal: "MPC mag airco uitzetten", regime: "Airco blijft aan (seizoen)" };
 const CV_LABEL = { off: "Uit", assist: "Bijspringen als airco het niet trekt", assist_primary: "Bijspringen + primair onder drempel" };
 const ACT_LABEL = { heating: "verwarmt", cooling: "koelt", idle: "stand-by", off: "uit", fan: "ventileert", drying: "droogt" };
 const AIRCO_MODE = { heat_cool: "auto", auto: "auto", heat: "verwarmen", cool: "koelen", off: "uit", dry: "drogen", fan_only: "ventilator" };
@@ -164,6 +164,11 @@ class KlimaatMpcPanel extends HTMLElement {
     } else if (a === "intro") {
       this._introHidden = !this._introHidden;
       try { localStorage.setItem("klimaat_mpc_intro", this._introHidden ? "hidden" : "shown"); } catch (err) { /* ignore */ }
+      this._render();
+    } else if (a === "cancel-override") {
+      this._ws({ type: `${DOMAIN}/cancel_override`, area_id: room });
+      const r = this._roomById(room);
+      if (r) { r.override = null; r.manual_until = null; }
       this._render();
     } else if (a === "reset") {
       if (confirm("Het geleerde model van deze kamer wissen? Het leren begint dan opnieuw.")) this._ws({ type: `${DOMAIN}/reset_model`, area_id: room });
@@ -443,14 +448,14 @@ class KlimaatMpcPanel extends HTMLElement {
     const aircoTxt = a ? `${esc(AIRCO_MODE[a.mode] || a.mode || "?")} ${fmt(a.sp, 1, "°")}` : "–";
     const nxt = r.next;
     return `<div class="card room ${r.hidden ? "dim" : ""}">
-      <div class="rt"><span class="name">${esc(r.name)}</span><span class="badge ${badge[0]}">${esc(badge[1])}</span></div>
+      <div class="rt"><span class="name">${esc(r.name)}</span><span>${r.override || r.manual_until ? `<button class="link" data-act="cancel-override" data-room="${r.area_id}" title="Override stoppen en terug naar het schema">✕ annuleren</button> ` : ""}<span class="badge ${badge[0]}">${esc(badge[1])}</span></span></div>
       <div class="temp-row">
         <div class="big">${fmt(r.T, 1, "°")}${r.H != null ? `<span class="hum">💧${fmt(r.H, 0, "%")}</span>` : ""}</div>
         <div class="state ${st}">${esc(stText)}${a?.action ? `<small>airco ${esc(ACT_LABEL[a.action] || a.action)}</small>` : ""}</div>
       </div>
       ${bar}
       <div class="stats">
-        <div><span>Doel nu</span><b>${fmt(r.target, 1, "°")}</b></div>
+        <div title="${s.room_mode === "auto" && r.high != null ? "Verwarmt tot de ondergrens, koelt pas boven de bovengrens" : ""}"><span>Doel nu</span><b>${fmt(r.target, 1, "°")}${s.room_mode === "auto" && r.high != null ? `–${fmt(r.high, 1, "°")}` : ""}</b></div>
         <div title="Voorspelling van het model"><span>Over 1 uur</span><b>${fmt(r.pred_1h, 1, "°")}</b></div>
         ${a ? `<div title="Huidige stand van de airco. MPC ${lk.sp != null ? "adviseert " + fmt(lk.sp, 1, "°") : "heeft nog geen advies"}"><span>Airco staat op</span><b>${aircoTxt}</b></div>` : `<div><span>CV</span><b>${r.cv?.on ? "aan" : "uit"}</b></div>`}
       </div>
@@ -462,7 +467,7 @@ class KlimaatMpcPanel extends HTMLElement {
         </div>
         <div class="steppers">${s.room_mode === "cool"
           ? step("day_temp", "Koelen tot", `Koelgrens in de comfortperiode (${s.weekday_start}–${s.weekday_end})`) + step("cool_max", "Anders max", "Buiten de comfortperiode, afwezig of op vakantie mag het warm worden tot hier")
-          : step("day_temp", "Dag", "Gewenste temperatuur overdag (volgens schema)") + step("night_temp", "Nacht/weg", "Temperatuur 's nachts en als niemand thuis is")}</div>
+          : step("day_temp", "Dag", "Gewenste temperatuur overdag (volgens schema)") + (s.room_mode === "auto" && r.airco ? step("day_cool", "Koelen boven", "Overdag: wordt het warmer dan dit (bezoek, zon), dan gaat de airco koelen") : "") + step("night_temp", "Nacht/weg", "Temperatuur 's nachts en als niemand thuis is")}</div>
       </div>
       <div class="rt foot">
         <div class="learn" title="Hoe zeker het model is over deze kamer. Groeit vanzelf als de airco een tijdje uit/stand-by staat (bijv. 's nachts).">
@@ -673,7 +678,7 @@ class KlimaatMpcPanel extends HTMLElement {
         ${row("Meeregelen", chk("room", "control", rs.control, r.area_id), "Uit = deze kamer niet aansturen")}
         ${coolOnly
           ? row("Koelen tot (comfortperiode)", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id), "Bijv. slaaptemperatuur")
-          : row("Dagtemperatuur", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id)) + row("Nacht / afwezig", num("room", "night_temp", rs.night_temp, { unit: C }, r.area_id))}
+          : row("Dagtemperatuur", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id)) + (r.airco ? row("Bovengrens overdag", num("room", "day_cool", rs.day_cool, { unit: C }, r.area_id), "Kamer op Auto: de airco verwarmt tot de dagtemperatuur en koelt pas als het warmer wordt dan dit (HomeKit: houd tussen dag en bovengrens)") : "") + row("Nacht / afwezig", num("room", "night_temp", rs.night_temp, { unit: C }, r.area_id))}
         ${r.airco ? row(coolOnly ? "Maximaal buiten comfortperiode" : "Maximaal bij nacht/afwezig", num("room", "cool_max", rs.cool_max, { unit: C }, r.area_id), coolOnly ? "Overdag, afwezig of op vakantie mag het warm worden tot hier" : "Koelt 's nachts/afwezig pas boven deze temperatuur") : ""}
         ${row("Comforttolerantie", num("room", "comfort_tol", rs.comfort_tol, { step: 0.1, unit: C }, r.area_id), coolOnly ? "Hoeveel boven de koelgrens nog acceptabel is" : "Hoeveel onder het doel nog acceptabel is")}
         <h4>Schema</h4>
@@ -729,6 +734,8 @@ class KlimaatMpcPanel extends HTMLElement {
       ${card("📱", "HomeKit en zelf bedienen", `<p>Per kamer is er een klimaat-entiteit (<i>Klimaat &lt;kamer&gt;</i>) die je via de HomeKit-bridge kunt delen, met Uit / Verwarmen / Koelen / Automatisch, ventilatorsnelheid en swing.</p>
         <ul><li>Temperatuur instellen in HomeKit = <b>override</b> voor ${fmt(s.override_minutes, 0)} minuten, daarna weer het schema.</li>
         <li>Bedien je de airco met de afstandsbediening of app, dan pauzeert MPC die kamer ${fmt(s.override_minutes, 0)} minuten.</li>
+        <li>Een override of pauze stop je met <b>✕ annuleren</b> op de kamerkaart, of met de schakelaar <i>Override</i> van de kamer (ook in HomeKit). Daarna gaat de ventilator weer op automatisch.</li>
+        <li>Kamer op <b>Auto</b>: de airco staat altijd op <i>verwarmen</i> of <i>koelen</i>, nooit op de eigen auto-stand. Hij verwarmt tot de dagtemperatuur en schakelt pas naar koelen als het warmer wordt dan de bovengrens (en terug als het onder de dagtemperatuur zakt).</li>
         <li>In observeermodus geeft de entiteit alles gewoon door aan de airco.</li></ul>`)}
       ${card("✈", "Vakantie en afwezig", `<p><b>Vakantiemodus</b> houdt alle kamers op minimaal ${fmt(s.vacation_temp, 1, "°")}${s.vacation_cool ? ` en koelt pas boven ${fmt(s.vacation_cool_max, 0, "°")}` : "; koelen gebeurt dan niet"}. Vul bij <b>Thuis op</b> in wanneer jullie terugkomen: MPC kijkt vooruit en zorgt dat het huis dan op temperatuur is. Wordt het buiten vanzelf koeler, dan wordt er niet onnodig voorgekoeld. Daarna gaat vakantie vanzelf uit.</p>
         <p>Met een aanwezigheidssensor gaat het huis bij vertrek automatisch naar de nacht-/afwezigtemperatuur.</p>`)}

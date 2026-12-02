@@ -198,6 +198,25 @@ def run() -> None:
     res_h = optimise(hot)
     print("summer vacation events:", [(e["idx"], e["teff"], e["mode"]) for e in res_h["events"]])
     assert all(e["mode"] != "cool" and e["mode"] != "auto" for e in res_h["events"]), "cools during vacation"
+    # auto room: the airco only ever gets heat or cool, never its own "auto"
+    assert all(e["mode"] in ("heat", "cool", "off") for e in res["events"]), "airco set to auto"
+    rs_a = dict(rs, day_cool=23.0)
+    segs_a = build_segments(now, n, 900, rs_a, gs, True, 0, None, None)
+    occ_a = [s for s in segs_a if s["kind"] == "occupied"]
+    assert occ_a and all(s["low"] == 21.0 and s["high"] == 23.0 for s in occ_a), "day range not 21-23"
+    # winter: heat to the lower limit
+    res_w = optimise(dict(prob, segments=segs_a, tout=[3.0] * n, T0=20.5))
+    print("auto room winter events:", [(e["key"].split(":")[0], e["teff"], e["mode"]) for e in res_w["events"]])
+    assert all(e["mode"] in ("heat", "off") for e in res_w["events"]), "auto room cools in winter"
+    # hot day: cool, but only to the upper limit (not to the day temperature)
+    res_hs = optimise(dict(prob, segments=segs_a, tout=[30.0] * n, T0=25.0, has_cv=False))
+    print("auto room summer events:", [(e["key"].split(":")[0], e["teff"], e["mode"]) for e in res_hs["events"]])
+    occ_ev = [e for e in res_hs["events"] if e["key"].startswith("occ")]
+    assert occ_ev and all(e["mode"] == "cool" and 22.5 <= e["teff"] <= 23.0 for e in occ_ev), "auto room must cool to the upper limit"
+    # override with a range ("houd tussen 20 en 24")
+    ovr = {"target": 20.0, "high": 24.0, "start": now.timestamp(), "until": now.timestamp() + 3600}
+    so = build_segments(now, n, 900, rs_a, gs, True, 0, None, ovr)
+    assert so[0]["key"].startswith("ovr") and so[0]["low"] == 20.0 and so[0]["high"] == 24.0, "override range"
     print("ALL CHECKS PASSED")
 
 

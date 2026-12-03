@@ -124,6 +124,7 @@ class Room:
         self.manual_until = 0.0
         self.emerg_since: float | None = None
         self.switch_since: float | None = None
+        self.cmd_retries = 0
         self.synced = False  # airco compared with the restored lock after a (re)start
         self.fan_until = 0.0  # fan speed changed via HomeKit: back to auto after the override time
         self.last_emergency = 0.0
@@ -1032,9 +1033,30 @@ class KlimaatManager:
         # --- manual change on the airco itself (remote / app) -> pause
         if active and room.airco and room.last_cmd and r["available"]:
             lc = room.last_cmd
-            if now_ts - lc.get("ts", 0) > 120:
-                sp_changed = lc.get("sp") is not None and r["sp"] is not None and abs(r["sp"] - lc["sp"]) > 0.05
-                mode_changed = lc.get("mode") is not None and r["mode"] is not None and r["mode"] != lc["mode"]
+            sp_changed = lc.get("sp") is not None and r["sp"] is not None and abs(r["sp"] - lc["sp"]) > 0.05
+            mode_changed = lc.get("mode") is not None and r["mode"] is not None and r["mode"] != lc["mode"]
+            waiting = False
+            if not (sp_changed or mode_changed):
+                lc["acked"] = True
+                room.cmd_retries = 0
+            elif not lc.get("acked", True):
+                # cloud integrations (AUX) can take 10+ minutes to show a new setting: while the
+                # airco still shows the setting from before our command, keep waiting
+                pre = lc.get("pre") or {}
+                still_pre = (r["mode"] == pre.get("mode") and (
+                    pre.get("sp") is None or r["sp"] is None or abs(r["sp"] - pre["sp"]) <= 0.05))
+                if still_pre:
+                    waiting = True
+                    if now_ts - lc.get("ts", 0) > 1200:
+                        if room.cmd_retries < 1:
+                            room.cmd_retries += 1
+                            room.add_log("Airco heeft de instelling na 20 min nog niet overgenomen: opnieuw sturen",
+                                         False, "info")
+                            room.locked = lk = None
+                        else:
+                            room.add_log("Airco neemt de instelling niet over (cloud?)", False, "error")
+                            lc["acked"] = True  # stop waiting; do not resend forever
+            if not waiting and now_ts - lc.get("ts", 0) > 120:
                 if (sp_changed or mode_changed) and room.manual_until < now_ts:
                     room.manual_until = now_ts + 60 * float(self.settings["override_minutes"])
                     room.last_cmd = {}
@@ -1297,7 +1319,7 @@ class KlimaatManager:
         need_mode = hmode is not None and a.state != hmode
         need_sp = sp is not None and hmode != "off" and (cur_sp is None or abs(cur_sp - sp) > 0.05)
         if not (need_mode or need_sp):
-            room.last_cmd = {"sp": cur_sp, "mode": _airco_mode(a.state), "ts": time.time()}
+            room.last_cmd = {"sp": cur_sp, "mode": _airco_mode(a.state), "ts": time.time(), "acked": True}
             return False
         try:
             if hmode == "off":
@@ -1325,7 +1347,8 @@ class KlimaatManager:
             room.add_log(f"Airco aansturen mislukt: {err}", False, "error")
             return False
         room.last_cmd = {"sp": sp if sp is not None else cur_sp,
-                         "mode": _airco_mode(hmode) if hmode else _airco_mode(a.state), "ts": time.time()}
+                         "mode": _airco_mode(hmode) if hmode else _airco_mode(a.state), "ts": time.time(),
+                         "acked": False, "pre": {"sp": cur_sp, "mode": _airco_mode(a.state)}}
         return True
 
     async def _cv_call(self, room: Room, on: bool, target: float) -> None:

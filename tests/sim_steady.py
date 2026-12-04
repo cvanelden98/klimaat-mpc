@@ -45,7 +45,7 @@ M.asyncio.sleep = nosleep
 
 room = types.SimpleNamespace()
 room.settings = dict(M.DEFAULT_ROOM, steady_mode=True, steady_fan="low", steady_sp=23.0, day_temp=20.0)
-room.airco = "climate.x"; room.steady = {}; room.steady_ok_since = None; room.samples = []
+room.airco = "climate.x"; room.steady = {}; room.steady_mem = M.SteadyMemory(); room.steady_ok_since = None; room.samples = []
 room.changes = []; room.logs = []; room.replan = False; room.locked = {"key": "occ:1", "kind": "occupied", "mode": "heat", "sp": 19.5}
 room.override = None; room.manual_until = 0; room.fan_until = 0; room.last_cmd = {}; room.now = {"T": 20.0}
 room.add_log = lambda t, a, k="info": room.logs.append(t)
@@ -53,14 +53,14 @@ room.override_active = lambda: False
 room.target_now = lambda: 20.0
 room.high_now = lambda: 23.0
 room.round_sp = lambda v: round(v * 2) / 2
-room.changes_24h = lambda: len(room.changes)
+room.changes_24h = lambda: sum(1 for c in room.changes if c > t - 86400)
 room.airco_step = lambda: 0.5
 
 # simple room: heat from airco depends on mode/setpoint/fan; losses to 5 °C outside
 def airco_kw(T):
     a = hass.airco.attributes
     if hass.airco.state != "heat": return 0.0
-    fan = {"auto": 2.5, "silent": 0.8, "low": 1.15, "medium": 1.7}.get(a["fan_mode"], 2.0)
+    fan = {"auto": 2.5, "silent": 0.8, "low": 1.15, "medium": 1.9}.get(a["fan_mode"], 2.0)
     err = a["temperature"] - (T + 0.5)   # airco's own sensor reads a bit warm
     if err <= 0: return 0.0
     return min(fan, 2.0 * err + 0.3)
@@ -82,16 +82,27 @@ async def run(hours, To=5.0, extra=0.0, stop_at=None):
         await mgr._steady(room, r, t, True, room.locked, False)
         if k % 30 == 0:
             log.append((round(t/3600, 1), round(T, 2), hass.airco.attributes["temperature"], hass.airco.attributes["fan_mode"], bool(room.steady.get("active"))))
+async def day(To, hours=8):
+    """One day segment: start from the normal setting, run, end of day."""
+    global T
+    room.locked = {"key": f"occ:{To}:{len(days)}", "kind": "occupied", "mode": "heat", "sp": 21.0}
+    hass.airco.state = "heat"; hass.airco.attributes.update({"temperature": 21.0, "fan_mode": "auto"})
+    mgr.global_now = {"To": To, "ghi": 0.0}
+    room.logs.clear(); log.clear(); n0 = len(hass.calls)
+    await run(hours, To=To)
+    days.append(To)
+    temps = [x[1] for x in log[4:]]
+    start = next((l for l in room.logs if l.startswith("Constant draaien:")), "-")
+    adj = sum(1 for l in room.logs if "bijgestuurd" in l or "gestopt" in l)
+    print(f"buiten {To:>4} °C | kamer {min(temps):.2f}–{max(temps):.2f} | bijsturingen {adj} | "
+          f"airco-commando's {len(hass.calls)-n0} | start: {start.split('→')[-1].strip() if start != '-' else '-'}")
+    room.locked = {"key": "night", "kind": "setback", "mode": "heat", "sp": 19.0}
+    await mgr._steady(room, {"T": T, "available": True, "mode": "heat", "sp": 23.0, "act": None}, t, True, room.locked, False)
+    T = 20.0
+days = []
 async def main():
-    await run(3)
-    print("na 3 uur (stabiel 5 °C buiten):"); [print("  ", x) for x in log[::2]]
-    print("logboek:", room.logs)
-    n = len(hass.calls)
-    log.clear(); await run(4, extra=0.6)   # visitors: +0.6 kW
-    print("bezoek +0.6 kW, 4 uur:", [x[1:4] for x in log[::2]]); print("logboek:", room.logs[-3:])
-    log.clear(); await run(4, To=-3.0)     # frost
-    print("vorst -3 °C, 4 uur:", [x[1:4] for x in log[::2]]); print("logboek:", room.logs[-3:])
-    log.clear(); await run(0.2, stop_at=2)
-    print("uitgezet:", room.logs[-1], "| fan:", hass.airco.attributes["fan_mode"], "| locked:", room.locked)
-    print("airco-commando's totaal:", len(hass.calls), [c[0] for c in hass.calls])
+    for To in [5, 5, 0, 0, 5, -4, -4, 10, 10, 0, -6, 2, 8]:
+        await day(To)
+        if "-v" in sys.argv and To == 10: print("   ", room.logs)
+    print("geleerd:", [(r["To"], r["fan"], r["dsp"], round(r["n"],1)) for r in room.steady_mem.records])
 asyncio.run(main())

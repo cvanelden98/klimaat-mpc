@@ -434,7 +434,7 @@ class KlimaatMpcPanel extends HTMLElement {
     if (r.override) badge = ["warn", `Override tot ${hhmm(r.override.until)}`];
     let ovr = "";
     if (r.steady && !r.override && !r.manual_until && !r.fan_until) {
-      ovr = `<div class="ovr steady"><span>🌀 Constant draaien: airco heat ${fmt(r.steady.sp, 1, "°")}, ventilator ${esc(r.steady.fan || "")}</span><button class="ovr-btn" data-act="steady-off" data-room="${r.area_id}" title="Constant draaien uitzetten: terug naar normaal, ventilator auto">Uit</button></div>`;
+      ovr = `<div class="ovr steady"><span>🌀 Constant draaien: airco heat ${fmt(r.steady.sp, 1, "°")}, ventilator ${esc(r.steady.fan || "")}${r.steady_learned ? ` · ${r.steady_learned} weersituaties geleerd` : ""}</span><button class="ovr-btn" data-act="steady-off" data-room="${r.area_id}" title="Constant draaien uitzetten: terug naar normaal, ventilator auto">Uit</button></div>`;
     }
     if (r.override || r.manual_until || r.fan_until) {
       const o = r.override;
@@ -707,7 +707,7 @@ class KlimaatMpcPanel extends HTMLElement {
           html += `<h4>Airco</h4>
         ${row("Gedrag nacht/afwezig", selx("setback_mode", rs.setback_mode, SETBACK_LABEL, r.area_id))}
         ${row("Airco-status betrouwbaar", chk("room", "action_reliable", rs.action_reliable !== false, r.area_id), "Uit als de airco altijd 'verwarmt' meldt (bijv. AC Freedom/AUX). MPC leert dan alleen uit de kamertemperatuur")}
-        ${row("Constant draaien", chk("room", "steady_mode", !!rs.steady_mode, r.area_id), "Overdag, als de kamer stabiel op temperatuur is: airco op een vaste hoge stand met vaste ventilator, zodat hij rustig doordraait in plaats van aan/uit te gaan. MPC stuurt hooguit 1× per uur bij. Uitzetten = direct terug naar normaal (ventilator auto)")}
+        ${row("Constant draaien", chk("room", "steady_mode", !!rs.steady_mode, r.area_id), "Overdag, als de kamer stabiel op temperatuur is: airco op een vaste stand met vaste ventilator, zodat hij rustig doordraait in plaats van aan/uit te gaan. MPC onthoudt welke stand bij welk weer goed ging en begint daar de volgende keer mee; bijsturen hooguit 1× per uur. Uitzetten = direct terug naar normaal (ventilator auto)")}
         ${rs.steady_mode ? row("Ventilator bij constant draaien", selx("steady_fan", rs.steady_fan || "low", { silent: "Stil", low: "Laag", medium: "Middel" }, r.area_id)) + row("Airco-stand bij constant draaien", num("room", "steady_sp", rs.steady_sp ?? 23, { unit: C }, r.area_id), "Bijv. 23: hoger dan de kamer, zodat de airco blijft draaien; de ventilatorstand bepaalt hoeveel warmte erin gaat") : ""}
         ${row("Max. wijzigingen per dag", num("room", "max_changes", rs.max_changes, { step: 1, min: 2 }, r.area_id), "Inclusief schemawissels")}
         ${row("Tussentijdse correctie bij", num("room", "emergency_hyst", rs.emergency_hyst, { step: 0.1, unit: C }, r.area_id), "Afwijking voordat MPC één keer extra bijstelt")}

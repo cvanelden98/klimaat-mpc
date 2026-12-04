@@ -25,7 +25,10 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
 - **Constant draaien (optioneel, per kamer):** overdag, zodra de kamer 30 min stabiel op temperatuur is,
   zet MPC de airco op een vaste hoge stand (standaard heat 23 °C) met een vaste ventilator (standaard
   *low*). De airco draait dan rustig door in plaats van aan/uit te schakelen met wisselende snelheden.
-  MPC stuurt hooguit 1× per uur bij (stand ±1 °C of ventilator één stap); bij >1 °C afwijking,
+  MPC **onthoudt** elk uur dat de kamer stabiel bleef welke stand dat deed, bij welke buitentemperatuur
+  en zon, en begint de volgende keer (ook volgend jaar) direct met de stand die bij dat weer werkte;
+  onbekend weer wordt afgeleid uit wat hij al weet. Bijsturen hooguit 1× per uur (naar de geleerde
+  stand voor het huidige weer, of één stap: stand ±1 °C / ventilator low↔medium); bij >1 °C afwijking,
   's avonds, bij een override of handmatige bediening gaat hij terug naar normaal (ventilator auto) en
   start later vanzelf opnieuw. Uitzetten (schakelaar *Constant draaien* of de knop *Uit* op de
   kamerkaart) = direct terug naar het normale gedrag. Tijdens constant draaien leert MPC geen

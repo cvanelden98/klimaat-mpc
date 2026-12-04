@@ -212,6 +212,7 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
             "constant_draaien": (f"heat {r.steady['sp']:.1f} °C, ventilator {r.steady.get('fan')}"
                                  if r.steady.get("active") else None),
             "constant_geleerd": len(r.steady_mem),
+            "constant_status": r.steady_wait,
             "leervoortgang": round(100 * r.model.passive.confidence()),
             "leermetingen": r.model.passive.count,
             "offset_metingen": r.model.offset.count("heat") + r.model.offset.count("cool"),

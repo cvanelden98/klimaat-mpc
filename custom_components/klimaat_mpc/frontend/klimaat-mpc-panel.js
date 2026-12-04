@@ -433,6 +433,9 @@ class KlimaatMpcPanel extends HTMLElement {
     if (r.fan_until && !r.override && !r.manual_until) badge = ["warn", `Ventilator tot ${hhmm(r.fan_until)}`];
     if (r.override) badge = ["warn", `Override tot ${hhmm(r.override.until)}`];
     let ovr = "";
+    if (!r.steady && r.steady_wait && !r.override && !r.manual_until && !r.fan_until) {
+      ovr = `<div class="ovr steady"><span>🌀 Constant draaien – ${esc(r.steady_wait)}</span></div>`;
+    }
     if (r.steady && !r.override && !r.manual_until && !r.fan_until) {
       ovr = `<div class="ovr steady"><span>🌀 Constant draaien: airco heat ${fmt(r.steady.sp, 1, "°")}, ventilator ${esc(r.steady.fan || "")}${r.steady_learned ? ` · ${r.steady_learned} weersituaties geleerd` : ""}</span><button class="ovr-btn" data-act="steady-off" data-room="${r.area_id}" title="Constant draaien uitzetten: terug naar normaal, ventilator auto">Uit</button></div>`;
     }

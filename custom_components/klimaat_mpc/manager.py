@@ -139,6 +139,7 @@ class Room:
         self.cmd_retries = 0
         self.steady: dict[str, Any] = {}  # "Constant draaien" state (active, key, sp, fan, ...)
         self.steady_ok_since: float | None = None
+        self.steady_wait: str | None = None  # why Constant draaien has not started (shown in HA/panel)
         self.steady_mem = SteadyMemory()  # which steady setting held the room, in which weather
         self.synced = False  # airco compared with the restored lock after a (re)start
         self.fan_until = 0.0  # fan speed changed via HomeKit: back to auto after the override time
@@ -1313,22 +1314,41 @@ class KlimaatManager:
             self.notify()
             return True
 
-        # --- not active: start once the room has been stable near the target for 30 min
+        # --- not active: start once the room has been stable (roughly on target) for 30 min;
+        # the fine tuning is done by Constant draaien itself
+        if not rs.get("steady_mode"):
+            room.steady_wait = None
+            room.steady_ok_since = None
+            return False
         if not want or target is None:
             room.steady_ok_since = None
+            if hand:
+                room.steady_wait = "wacht: override/handmatige bediening loopt"
+            elif lk is None or lk.get("kind") != "occupied":
+                room.steady_wait = "wacht: alleen overdag (tijdens het schema)"
+            elif lk.get("mode") != "heat":
+                room.steady_wait = f"wacht: airco staat niet op verwarmen ({lk.get('mode')})"
+            else:
+                room.steady_wait = "wacht: geen kamertemperatuur/airco"
             return False
         vals = self._recent_T(room, r)
         mean = sum(vals) / len(vals)
-        if len(vals) < 4 or abs(mean - target) > 0.3 or max(abs(v - target) for v in vals) > 0.6:
+        swing = max(vals) - min(vals) if vals else 0.0
+        if len(vals) < 4 or abs(mean - target) > 0.6 or swing > 0.8:
             room.steady_ok_since = None
+            room.steady_wait = (f"wacht: kamer {mean:.1f} °C (schommeling {swing:.1f} K) moet 30 min stabiel "
+                                f"binnen ±0,6 K van {target:.1f} °C zijn")
             return False
         if room.steady_ok_since is None:
             room.steady_ok_since = now_ts
-            return False
-        if now_ts - room.steady_ok_since < 1800:
+        left = 1800 - (now_ts - room.steady_ok_since)
+        if left > 0:
+            room.steady_wait = f"start over ±{int(left // 60) + 1} min (kamer stabiel op {mean:.1f} °C)"
             return False
         if room.changes_24h() >= int(rs["max_changes"]) + 2:
+            room.steady_wait = "wacht: maximum aantal airco-wijzigingen voor vandaag bereikt"
             return False
+        room.steady_wait = None
         if self._fan_name(room, str(rs.get("steady_fan") or "low")) is None:
             room.add_log("Constant draaien: de airco kent ventilatorstand "
                          f"'{rs.get('steady_fan')}' niet", False, "error")
@@ -1643,6 +1663,7 @@ class KlimaatManager:
             "manual_until": room.manual_until or None,
             "fan_until": room.fan_until or None,
             "steady_learned": len(room.steady_mem),
+            "steady_wait": room.steady_wait,
             "steady": ({"sp": room.steady.get("sp"), "fan": room.steady.get("fan"), "since": room.steady.get("since")}
                        if room.steady.get("active") else None),
             "now": plan.get("now"),

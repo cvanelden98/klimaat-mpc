@@ -45,7 +45,7 @@ M.asyncio.sleep = nosleep
 
 room = types.SimpleNamespace()
 room.settings = dict(M.DEFAULT_ROOM, steady_mode=True, steady_fan="low", steady_sp=23.0, day_temp=20.0)
-room.airco = "climate.x"; room.steady = {}; room.steady_mem = M.SteadyMemory(); room.steady_ok_since = None; room.samples = []
+room.airco = "climate.x"; room.steady_wait = None; room.steady = {}; room.steady_mem = M.SteadyMemory(); room.steady_ok_since = None; room.samples = []
 room.changes = []; room.logs = []; room.replan = False; room.locked = {"key": "occ:1", "kind": "occupied", "mode": "heat", "sp": 19.5}
 room.override = None; room.manual_until = 0; room.fan_until = 0; room.last_cmd = {}; room.now = {"T": 20.0}
 room.add_log = lambda t, a, k="info": room.logs.append(t)

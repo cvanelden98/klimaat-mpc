@@ -153,7 +153,9 @@ def offset_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: f
     mode = win[-1].get("mode")
     if sp is None or mode in (None, "off"):
         return None
-    if any(s.get("sp") != sp or s.get("mode") != mode or s.get("cv") or s.get("win") for s in win):
+    if any(s.get("sp") != sp or s.get("mode") != mode or s.get("cv") or s.get("win") or s.get("st")
+           for s in win):
+        # "st": Constant draaien (high setpoint, fixed fan) says nothing about the normal offset
         return None
     # slope over the whole 90 min: an airco that cycles on/off makes the room swing ±0.4 K
     slope = _slope([s["t"] for s in win], [s["T"] for s in win])

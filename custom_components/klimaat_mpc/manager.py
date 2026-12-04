@@ -47,6 +47,8 @@ from .const import (
     ROOM_MODES,
     SAMPLE_S,
     SETBACK_MODES,
+    STEADY_FANS,
+    FAN_ORDER,
     SIGNAL_UPDATE,
     STEP_S,
 )
@@ -125,6 +127,8 @@ class Room:
         self.emerg_since: float | None = None
         self.switch_since: float | None = None
         self.cmd_retries = 0
+        self.steady: dict[str, Any] = {}  # "Constant draaien" state (active, key, sp, fan, ...)
+        self.steady_ok_since: float | None = None
         self.synced = False  # airco compared with the restored lock after a (re)start
         self.fan_until = 0.0  # fan speed changed via HomeKit: back to auto after the override time
         self.last_emergency = 0.0
@@ -303,6 +307,7 @@ class Room:
             "fan_until": self.fan_until,
             # the learning window (45 min) survives a restart instead of starting over
             "samples": list(self.samples),
+            "steady": self.steady,
         }
 
     def load_state(self, d: dict[str, Any] | None) -> None:
@@ -316,6 +321,7 @@ class Room:
         self.last_emergency = float(d.get("last_emergency") or 0)
         self.fan_until = float(d.get("fan_until") or 0)
         self.samples = deque(d.get("samples") or [], maxlen=self.samples.maxlen)
+        self.steady = dict(d.get("steady") or {})
 
 
 class KlimaatManager:
@@ -511,7 +517,8 @@ class KlimaatManager:
         room = self.rooms[area_id]
         if key not in DEFAULT_ROOM:
             raise ValueError(f"onbekende instelling {key}")
-        allowed = {"room_mode": ROOM_MODES, "setback_mode": SETBACK_MODES, "cv_strategy": CV_STRATEGIES}
+        allowed = {"room_mode": ROOM_MODES, "setback_mode": SETBACK_MODES, "cv_strategy": CV_STRATEGIES,
+                   "steady_fan": STEADY_FANS}
         if key in allowed and value not in allowed[key]:
             raise ValueError(f"ongeldige waarde {value} voor {key}")
         if key in ("weekday_start", "weekday_end", "weekend_start", "weekend_end"):
@@ -519,6 +526,9 @@ class KlimaatManager:
         room.settings[key] = value
         if key == "hidden":
             room.settings["hidden_set"] = True  # explicit choice beats the automatic default
+        if key in ("steady_mode", "steady_fan", "steady_sp") and room.steady.get("active"):
+            # stop "Constant draaien" now (it restarts with the new fan / setpoint once stable)
+            room.steady["stop"] = "instelling gewijzigd"
         if key in ("day_temp", "night_temp", "day_cool", "cool_max", "room_mode", "setback_mode", "cv_strategy"):
             # user changed what the current segment means: re-apply once
             room.locked = None
@@ -901,6 +911,7 @@ class KlimaatManager:
             "t": t, "T": r["T"], "H": r["H"], "To": g["To"], "g": g["g3"], "ghi": g["ghi"],
             "sp": r["sp"] if room.airco else None, "mode": r["mode"] if room.airco else "off",
             "act": r["act"], "cv": r["cv"], "pw": r["pw"], "win": r["win"],
+            "st": 1 if room.steady.get("active") else 0,
         }
         prev = room.samples[-1] if room.samples else None
         room.samples.append(s)
@@ -1072,7 +1083,8 @@ class KlimaatManager:
 
         # --- after a restart: the restored lock may not match the airco (changed while HA was down,
         # or a command that never arrived). Re-apply once instead of waiting for the next segment.
-        if active and not room.synced and room.airco and r["available"] and lk and not paused:
+        if active and not room.synced and room.airco and r["available"] and lk and not paused \
+                and not room.steady.get("active"):
             room.synced = True
             lsp, lmode = lk.get("sp"), lk.get("mode")
             if lmode not in (None, "off") and (
@@ -1086,6 +1098,11 @@ class KlimaatManager:
         # --- segment transitions (the only planned moments the airco is touched)
         ev_state = (ev["key"], bool(ev.get("boost")))
         lk_state = (lk["key"], bool(lk.get("boost"))) if lk else None
+        if ev_state != lk_state and not paused and room.steady.get("active") \
+                and ev["key"] == room.steady.get("key") and lk is not None:
+            # replanned boost inside the same day segment: "Constant draaien" keeps the airco as is
+            lk.update({"boost": ev.get("boost") or 0.0, "boost_end": ev.get("boost_end")})
+            lk_state = ev_state
         if ev_state != lk_state and not paused:
             seg = next((s for s in room.plan.get("segments", []) if s["key"] == ev["key"]), None)
             room.locked = {
@@ -1112,13 +1129,186 @@ class KlimaatManager:
             room.replan = True
             lk = room.locked
 
+        # --- "Constant draaien" (optional): owns the airco while it is active
+        steady = False
+        if room.airco:
+            steady = await self._steady(room, r, now_ts, active, room.locked, paused)
+
         # --- emergency correction with wide hysteresis
-        if lk and r["T"] is not None and not paused and room.airco and lk.get("teff") is not None:
+        if not steady and lk and r["T"] is not None and not paused and room.airco and lk.get("teff") is not None:
             await self._emergency(room, r, now_ts, active)
 
         # --- CV (may switch freely, it does not beep)
         if room.cv:
             await self._control_cv(room, r, now_ts, active)
+
+    # ================================================================ "Constant draaien"
+    def _fan_modes(self, room: Room) -> list[str]:
+        a = self.hass.states.get(room.airco) if room.airco else None
+        return [str(m) for m in (a.attributes.get("fan_modes") or [])] if a else []
+
+    def _fan_name(self, room: Room, want: str) -> str | None:
+        """The airco's own name for a fan speed (case-insensitive), or None."""
+        for m in self._fan_modes(room):
+            if m.lower() == want.lower():
+                return m
+        return None
+
+    async def _set_fan(self, room: Room, fan: str | None) -> bool:
+        if not fan or not room.airco:
+            return False
+        a = self.hass.states.get(room.airco)
+        if a is None or a.state in BAD or a.attributes.get("fan_mode") == fan:
+            return False
+        try:
+            await self.hass.services.async_call("climate", "set_fan_mode",
+                                                {"entity_id": room.airco, "fan_mode": fan}, blocking=True)
+            return True
+        except Exception as err:  # noqa: BLE001
+            room.add_log(f"Ventilator instellen mislukt: {err}", False, "error")
+            return False
+
+    def _recent_T(self, room: Room, r: dict[str, Any], n: int = 6) -> list[float]:
+        vals = [x["T"] for x in list(room.samples)[-n:] if x.get("T") is not None]
+        if r.get("T") is not None:
+            vals.append(r["T"])
+        return vals
+
+    async def _steady_stop(self, room: Room, why: str, active: bool, fan_auto: bool, reapply: bool) -> None:
+        room.steady = {}
+        room.steady_ok_since = None
+        room.add_log(f"Constant draaien gestopt ({why})", False, "info")
+        if active and fan_auto:
+            await self._reset_fan(room)
+        if reapply:
+            room.locked = None  # back to the normal plan setting
+        room.replan = True
+        self.notify()
+
+    async def _steady(self, room: Room, r: dict[str, Any], now_ts: float, active: bool,
+                      lk: dict[str, Any] | None, paused: bool) -> bool:
+        """Optional "Constant draaien": True while it controls the airco (no other corrections).
+
+        Day segment, airco heating, room stable near the target for 30 min -> airco heat on a high
+        setpoint (default 23) with a fixed fan (default low), so it runs continuously instead of
+        cycling. A slow outer loop (at most once per hour, after 30 min of deviation) adjusts the
+        setpoint by 1 K or the fan by one step. Anything else (evening, override, manual use,
+        cooling needed, option off) returns to the normal behaviour with the fan on auto.
+        """
+        rs = room.settings
+        st = room.steady
+        hand = paused or room.override_active()
+        want = bool(rs.get("steady_mode")) and active and r["available"] and lk is not None \
+            and lk.get("kind") == "occupied" and lk.get("mode") == "heat" and not hand \
+            and r["T"] is not None
+        target = room.target_now()
+
+        if st.get("active"):
+            if st.get("stop"):
+                await self._steady_stop(room, st["stop"], active, True, True)
+                return False
+            if hand:
+                # the user took over: leave the airco alone (the fan is reset when the override ends)
+                await self._steady_stop(room, "handmatig/override", active, False, False)
+                return False
+            if not rs.get("steady_mode") or not active:
+                await self._steady_stop(room, "uitgezet", active, True, True)
+                return False
+            if lk is None or lk.get("key") != st.get("key") or lk.get("kind") != "occupied":
+                await self._steady_stop(room, "einde dagdeel", active, True, False)
+                return False
+            if r["mode"] not in ("heat", None):
+                await self._steady_stop(room, f"airco staat op {r['mode']}", active, True, True)
+                return False
+            if room.settings.get("room_mode") == "auto" and await self._regime_switch(room, r, now_ts, active):
+                if (room.locked or {}).get("mode") == "cool":
+                    await self._steady_stop(room, "koelen nodig", active, True, False)
+                return True
+            if target is None:
+                return True
+            vals = self._recent_T(room, r)
+            dev = sum(vals) / len(vals) - target
+            if abs(dev) <= 0.4:
+                st["dev_since"] = None
+                return True
+            if st.get("dev_since") is None:
+                st["dev_since"] = now_ts
+                return True
+            if abs(dev) > 1.0 and now_ts - st["dev_since"] >= 1200:
+                # big disturbance (frost, door open, many visitors): the normal control recovers
+                # much faster; Constant draaien restarts by itself once the room is stable again
+                await self._steady_stop(room, f"afwijking {dev:+.1f} K", active, True, True)
+                return False
+            if now_ts - st["dev_since"] < 1800 or now_ts - st.get("last_adj", 0) < 3600:
+                return True
+            fans = [f for f in FAN_ORDER if self._fan_name(room, f)]
+            cur_fan = str(st.get("fan") or "").lower()
+            base_fan = str(rs.get("steady_fan") or "low").lower()
+            i = fans.index(cur_fan) if cur_fan in fans else -1
+            sp, fan = float(st["sp"]), st.get("fan")
+            if dev > 0:  # too warm: first back to the chosen fan, then a lower setpoint
+                if cur_fan in fans and base_fan in fans and i > fans.index(base_fan):
+                    fan = self._fan_name(room, fans[i - 1])
+                elif sp - 1.0 >= target - 1.0:
+                    sp -= 1.0
+                else:
+                    await self._steady_stop(room, "blijft te warm", active, True, True)
+                    return False
+            else:  # too cold: first the setpoint back up, then one fan step higher (max medium)
+                if sp + 1.0 <= float(rs.get("steady_sp") or 23.0):
+                    sp += 1.0
+                elif 0 <= i < len(fans) - 1 and fans[i + 1] in ("low", "medium"):
+                    fan = self._fan_name(room, fans[i + 1])
+                else:
+                    await self._steady_stop(room, "blijft te koud", active, True, True)
+                    return False
+            sp = room.round_sp(sp)
+            changed = False
+            if sp != st["sp"]:
+                changed = await self._airco_call(room, sp=sp, mode="heat") or changed
+            if fan != st.get("fan"):
+                changed = await self._set_fan(room, fan) or changed
+            if changed:
+                room.changes.append(now_ts)
+            st.update({"sp": sp, "fan": fan, "last_adj": now_ts, "dev_since": None})
+            room.add_log(f"Constant draaien bijgestuurd: kamer {dev:+.1f} K → airco heat {sp:.1f} °C, "
+                         f"ventilator {fan}", True, "plan")
+            self.notify()
+            return True
+
+        # --- not active: start once the room has been stable near the target for 30 min
+        if not want or target is None:
+            room.steady_ok_since = None
+            return False
+        vals = self._recent_T(room, r)
+        mean = sum(vals) / len(vals)
+        if len(vals) < 4 or abs(mean - target) > 0.3 or max(abs(v - target) for v in vals) > 0.6:
+            room.steady_ok_since = None
+            return False
+        if room.steady_ok_since is None:
+            room.steady_ok_since = now_ts
+            return False
+        if now_ts - room.steady_ok_since < 1800:
+            return False
+        if room.changes_24h() >= int(rs["max_changes"]) + 2:
+            return False
+        fan = self._fan_name(room, str(rs.get("steady_fan") or "low"))
+        if fan is None:
+            room.add_log("Constant draaien: de airco kent ventilatorstand "
+                         f"'{rs.get('steady_fan')}' niet", False, "error")
+            room.steady_ok_since = None
+            return False
+        sp = room.round_sp(max(float(rs.get("steady_sp") or 23.0), target + 1.0))
+        changed = await self._airco_call(room, sp=sp, mode="heat")
+        changed = await self._set_fan(room, fan) or changed
+        if changed:
+            room.changes.append(now_ts)
+        room.steady = {"active": True, "key": lk["key"], "sp": sp, "fan": fan, "since": now_ts,
+                       "last_adj": now_ts, "dev_since": None}
+        room.add_log(f"Constant draaien: kamer stabiel op {mean:.1f} °C → airco heat {sp:.1f} °C, "
+                     f"ventilator {fan}", True, "plan")
+        self.notify()
+        return True
 
     def _describe(self, room: Room, ev: dict[str, Any], sp: float | None) -> str:
         when = dt_util.as_local(dt_util.utc_from_timestamp(ev["ts"])).strftime("%H:%M")
@@ -1414,6 +1604,8 @@ class KlimaatManager:
             "override": room.override if room.override and room.override["until"] > time.time() else None,
             "manual_until": room.manual_until or None,
             "fan_until": room.fan_until or None,
+            "steady": ({"sp": room.steady.get("sp"), "fan": room.steady.get("fan"), "since": room.steady.get("since")}
+                       if room.steady.get("active") else None),
             "now": plan.get("now"),
             "next": nxt,
             "pred_1h": plan["T"][4] if plan.get("ok") else None,

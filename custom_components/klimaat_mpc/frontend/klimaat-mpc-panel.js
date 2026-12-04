@@ -165,6 +165,11 @@ class KlimaatMpcPanel extends HTMLElement {
       this._introHidden = !this._introHidden;
       try { localStorage.setItem("klimaat_mpc_intro", this._introHidden ? "hidden" : "shown"); } catch (err) { /* ignore */ }
       this._render();
+    } else if (a === "steady-off") {
+      this._ws({ type: `${DOMAIN}/set_room`, area_id: room, key: "steady_mode", value: false });
+      const r = this._roomById(room);
+      if (r) { r.steady = null; if (r.settings) r.settings.steady_mode = false; }
+      this._render();
     } else if (a === "cancel-override") {
       this._ws({ type: `${DOMAIN}/cancel_override`, area_id: room });
       const r = this._roomById(room);
@@ -428,6 +433,9 @@ class KlimaatMpcPanel extends HTMLElement {
     if (r.fan_until && !r.override && !r.manual_until) badge = ["warn", `Ventilator tot ${hhmm(r.fan_until)}`];
     if (r.override) badge = ["warn", `Override tot ${hhmm(r.override.until)}`];
     let ovr = "";
+    if (r.steady && !r.override && !r.manual_until && !r.fan_until) {
+      ovr = `<div class="ovr steady"><span>🌀 Constant draaien: airco heat ${fmt(r.steady.sp, 1, "°")}, ventilator ${esc(r.steady.fan || "")}</span><button class="ovr-btn" data-act="steady-off" data-room="${r.area_id}" title="Constant draaien uitzetten: terug naar normaal, ventilator auto">Uit</button></div>`;
+    }
     if (r.override || r.manual_until || r.fan_until) {
       const o = r.override;
       const what = o ? `Override ${fmt(o.target, 1, "°")}${o.high != null ? "–" + fmt(o.high, 1, "°") : ""} tot ${hhmm(o.until)}`
@@ -699,6 +707,8 @@ class KlimaatMpcPanel extends HTMLElement {
           html += `<h4>Airco</h4>
         ${row("Gedrag nacht/afwezig", selx("setback_mode", rs.setback_mode, SETBACK_LABEL, r.area_id))}
         ${row("Airco-status betrouwbaar", chk("room", "action_reliable", rs.action_reliable !== false, r.area_id), "Uit als de airco altijd 'verwarmt' meldt (bijv. AC Freedom/AUX). MPC leert dan alleen uit de kamertemperatuur")}
+        ${row("Constant draaien", chk("room", "steady_mode", !!rs.steady_mode, r.area_id), "Overdag, als de kamer stabiel op temperatuur is: airco op een vaste hoge stand met vaste ventilator, zodat hij rustig doordraait in plaats van aan/uit te gaan. MPC stuurt hooguit 1× per uur bij. Uitzetten = direct terug naar normaal (ventilator auto)")}
+        ${rs.steady_mode ? row("Ventilator bij constant draaien", selx("steady_fan", rs.steady_fan || "low", { silent: "Stil", low: "Laag", medium: "Middel" }, r.area_id)) + row("Airco-stand bij constant draaien", num("room", "steady_sp", rs.steady_sp ?? 23, { unit: C }, r.area_id), "Bijv. 23: hoger dan de kamer, zodat de airco blijft draaien; de ventilatorstand bepaalt hoeveel warmte erin gaat") : ""}
         ${row("Max. wijzigingen per dag", num("room", "max_changes", rs.max_changes, { step: 1, min: 2 }, r.area_id), "Inclusief schemawissels")}
         ${row("Tussentijdse correctie bij", num("room", "emergency_hyst", rs.emergency_hyst, { step: 0.1, unit: C }, r.area_id), "Afwijking voordat MPC één keer extra bijstelt")}
         ${row("Min. tijd tussen correcties", num("room", "emergency_interval", rs.emergency_interval, { step: 15, unit: "min" }, r.area_id))}`;
@@ -1051,6 +1061,8 @@ h4 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color: var(
 .ovr { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:10px 0 2px; padding:8px 8px 8px 12px; border-radius:12px; background: color-mix(in srgb, var(--warning-color, #f59e0b) 16%, transparent); font-size:13px; }
 .ovr-btn { border:0; border-radius:999px; padding:7px 14px; background: var(--warning-color, #f59e0b); color:#fff; font:inherit; font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap; }
 .ovr-btn:hover { filter: brightness(1.08); }
+.ovr.steady { background: color-mix(in srgb, var(--primary-color, #03a9f4) 14%, transparent); }
+.ovr.steady .ovr-btn { background: var(--primary-color, #03a9f4); }
 .link.danger { color: var(--error-color, #c62828); }
 .ghost { background: var(--soft); border:0; color: inherit; font:inherit; font-size:13px; padding:8px 16px; border-radius:999px; cursor:pointer; margin-bottom:6px; }
 .info { display:inline-grid; place-items:center; width:15px; height:15px; border-radius:50%; background: var(--soft2); font-size:10px; font-style:italic; font-weight:700; margin-left:4px; cursor:help; }

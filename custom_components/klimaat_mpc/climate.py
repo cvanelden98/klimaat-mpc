@@ -209,6 +209,8 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
             "bovengrens": r.high_now(),
             "handmatige_pauze_tot": r.manual_until or None,
             "cv_aan": r.cv_on,
+            "constant_draaien": (f"heat {r.steady['sp']:.1f} °C, ventilator {r.steady.get('fan')}"
+                                 if r.steady.get("active") else None),
             "leervoortgang": round(100 * r.model.passive.confidence()),
             "leermetingen": r.model.passive.count,
             "offset_metingen": r.model.offset.count("heat") + r.model.offset.count("cool"),

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.5.4"
+VERSION = "0.6.0"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -90,8 +90,15 @@ DEFAULT_ROOM = {
     "emergency_interval": 120,
     # does the airco report hvac_action (heating/idle) truthfully? Off = ignore it
     "action_reliable": True,
+    # "Constant draaien": during the day, once the room is stable, run the airco continuously on a
+    # high setpoint with a fixed low fan instead of letting it cycle (off = normal behaviour)
+    "steady_mode": False,
+    "steady_fan": "low",
+    "steady_sp": 23.0,
 }
 
 ROOM_MODES = ["auto", "heat", "cool", "off"]
 SETBACK_MODES = ["auto", "optimal", "regime"]
+STEADY_FANS = ["silent", "low", "medium"]
+FAN_ORDER = ["silent", "low", "medium", "high", "turbo"]
 CV_STRATEGIES = ["off", "assist", "assist_primary"]

@@ -24,6 +24,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
         ents.append(RoomSwitch(mgr, room, "control", "Meeregelen", "mdi:thermostat-auto"))
         ents.append(OverrideSwitch(mgr, room))
         if room.airco:
+            ents.append(RoomSwitch(mgr, room, "steady_mode", "Constant draaien", "mdi:fan-clock"))
             sw = RoomSwitch(mgr, room, "action_reliable", "Airco-status betrouwbaar", "mdi:check-network")
             sw._attr_entity_category = EntityCategory.CONFIG
             ents.append(sw)

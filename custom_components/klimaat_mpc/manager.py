@@ -1331,19 +1331,19 @@ class KlimaatManager:
             else:
                 room.steady_wait = "wacht: geen kamertemperatuur/airco"
             return False
-        vals = self._recent_T(room, r)
-        mean = sum(vals) / len(vals)
-        swing = max(vals) - min(vals) if vals else 0.0
-        if len(vals) < 4 or abs(mean - target) > 0.6 or swing > 0.8:
-            room.steady_ok_since = None
-            room.steady_wait = (f"wacht: kamer {mean:.1f} °C (schommeling {swing:.1f} K) moet 30 min stabiel "
-                                f"binnen ±0,6 K van {target:.1f} °C zijn")
+        # judged over the last hour: the normal on/off cycling of the airco makes the room swing
+        # ±0.5 K within half an hour, which is exactly what Constant draaien is meant to remove
+        hs = [x for x in list(room.samples)[-12:] if x.get("T") is not None]
+        if len(hs) < 10:
+            room.steady_wait = f"wacht: nog {12 - len(hs)} metingen (5 min) nodig"
             return False
-        if room.steady_ok_since is None:
-            room.steady_ok_since = now_ts
-        left = 1800 - (now_ts - room.steady_ok_since)
-        if left > 0:
-            room.steady_wait = f"start over ±{int(left // 60) + 1} min (kamer stabiel op {mean:.1f} °C)"
+        hT = [x["T"] for x in hs]
+        mean = sum(hT) / len(hT)
+        slope = _slope_kh([x["t"] for x in hs], hT)
+        swing = max(hT) - min(hT)
+        if abs(mean - target) > 0.6 or abs(slope) > 0.4 or swing > 1.5:
+            room.steady_wait = (f"wacht: kamer gemiddeld {mean:.1f} °C, trend {slope:+.1f} K/u; moet een uur "
+                                f"rond {target:.1f} °C (±0,6) zonder duidelijke trend zijn")
             return False
         if room.changes_24h() >= int(rs["max_changes"]) + 2:
             room.steady_wait = "wacht: maximum aantal airco-wijzigingen voor vandaag bereikt"

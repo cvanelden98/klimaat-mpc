@@ -21,6 +21,8 @@ ROOM_NUMBERS = [
     ("night_temp", "Nacht-/afwezigtemperatuur", 10, 24, 0.5, C, "mdi:weather-night", False, False, False),
     ("day_cool", "Bovengrens overdag (koelen vanaf)", 20, 30, 0.5, C, "mdi:thermometer-chevron-up",
      False, True, False),
+    ("cool_adapt_start", "Koelgrens stijgt vanaf buitentemperatuur", 20, 35, 0.5, C, "mdi:sun-thermometer", True, True, False),
+    ("cool_adapt_max", "Hoogste koelgrens op hete dagen", 22, 30, 0.5, C, "mdi:thermometer-high", True, True, False),
     ("steady_sp", "Airco-stand bij constant draaien", 18, 30, 0.5, C, "mdi:fan-clock", True, True, False),
     ("cool_max", "Max. temperatuur nacht/afwezig (koelen)", 22, 32, 0.5, C, "mdi:snowflake-thermometer",
      False, True, False),

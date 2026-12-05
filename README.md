@@ -22,6 +22,9 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
   primair onder een in te stellen buitentemperatuur. De CV mag vrij schakelen.
 - **Zonne-buffer**: bij verwacht zonne-overschot mag de MPC (max. één keer per dag) de kamer iets
   extra opwarmen/koelen om eigen stroom op te slaan in de woning.
+- **Koelgrens volgt de buitentemperatuur:** op hete dagen gaat de bovengrens omhoog (standaard
+  +0,5 °C per graad dat het buiten warmer wordt dan 26 °C, tot max. 26 °C), dus bij 30 °C buiten
+  koelt hij tot 25 i.p.v. 23. Per kamer aan/uit en instelbaar; een override blijft zoals ingesteld.
 - **Constant draaien (optioneel, per kamer):** overdag, zodra de kamer 30 min stabiel op temperatuur is,
   zet MPC de airco op een vaste hoge stand (standaard heat 23 °C) met een vaste ventilator (standaard
   *low*). De airco draait dan rustig door in plaats van aan/uit te schakelen met wisselende snelheden.

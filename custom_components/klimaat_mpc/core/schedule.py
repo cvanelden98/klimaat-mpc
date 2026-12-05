@@ -36,6 +36,35 @@ def occupied_intervals(now: datetime, hours: float, rs: dict[str, Any]) -> list[
     return out
 
 
+def adapt_cooling(segs: list[dict[str, Any]], tout: list[float], rs: dict[str, Any]) -> None:
+    """Hot day -> warmer cooling limit (cooling to 23 °C when it is 34 °C outside is not pleasant).
+
+    The upper limit of a day segment rises `cool_adapt_slope` K per K that the warmest outdoor
+    temperature during that segment exceeds `cool_adapt_start`, up to `cool_adapt_max`. A room on
+    "Koelen" (cooling only) gets the same rise on its target. Overrides are left alone.
+    """
+    if not rs.get("cool_adaptive", True) or not tout:
+        return
+    start = float(rs.get("cool_adapt_start", 26.0))
+    slope = float(rs.get("cool_adapt_slope", 0.5))
+    cap = float(rs.get("cool_adapt_max", 26.0))
+    for sg in segs:
+        if sg["kind"] != "occupied" or str(sg["key"]).startswith("ovr"):
+            continue
+        w = [t for t in tout[sg["start"]:max(sg["start"] + 1, sg["end"])] if t is not None]
+        if not w:
+            continue
+        rise = max(0.0, slope * (max(w) - start))
+        if rise <= 0:
+            continue
+        rise = round(rise * 2) / 2
+        sg["high"] = max(sg["high"], min(sg["high"] + rise, cap))
+        if rs.get("room_mode") == "cool":
+            sg["target"] = max(sg["target"], min(sg["target"] + rise, cap))
+            sg["low"] = sg["target"]
+        sg["cool_adapt"] = rise
+
+
 def build_segments(
     now: datetime,
     n: int,

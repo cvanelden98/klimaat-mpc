@@ -56,7 +56,7 @@ from .core.steady import SteadyMemory, build_ladder, ladder_index
 from .core.optimizer import optimise
 from .core.price import normalise, parse_prices, price_at
 from .core.pv import PVForecaster
-from .core.schedule import build_segments, parse_time
+from .core.schedule import build_segments, parse_time, adapt_cooling
 from .core.solar import CONDITION_CLOUDS, irradiance
 from .core.thermal import RoomModel
 
@@ -543,7 +543,8 @@ class KlimaatManager:
         if key in ("steady_mode", "steady_fan", "steady_sp") and room.steady.get("active"):
             # stop "Constant draaien" now (it restarts with the new fan / setpoint once stable)
             room.steady["stop"] = "instelling gewijzigd"
-        if key in ("day_temp", "night_temp", "day_cool", "cool_max", "room_mode", "setback_mode", "cv_strategy"):
+        if key in ("day_temp", "night_temp", "day_cool", "cool_max", "room_mode", "setback_mode", "cv_strategy",
+                   "cool_adaptive", "cool_adapt_start", "cool_adapt_max"):
             # user changed what the current segment means: re-apply once
             room.locked = None
         room.replan = True
@@ -970,6 +971,7 @@ class KlimaatManager:
             vac_since = time.time()
         segs = build_segments(now, HORIZON, STEP_S, rs, gs, self.home, self.away_since, vac_since, room.override,
                               self.vacation_until_ts() if vac_since is not None else None)
+        adapt_cooling(segs, inputs["tout"], rs)
         n_air = max(1, sum(1 for x in self.rooms.values() if x.airco))
         surplus = [max(0.0, p - b) / n_air for p, b in zip(inputs["pv"], inputs["base"])]
         if self.conf.get(CONF_PV) is None:

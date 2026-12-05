@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.6.3"
+VERSION = "0.7.0"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -92,6 +92,11 @@ DEFAULT_ROOM = {
     "action_reliable": True,
     # "Constant draaien": during the day, once the room is stable, run the airco continuously on a
     # high setpoint with a fixed low fan instead of letting it cycle (off = normal behaviour)
+    # hot day: the cooling limit rises 0.5 K per K that it is warmer than 26 °C outside, max 26 °C
+    "cool_adaptive": True,
+    "cool_adapt_start": 26.0,
+    "cool_adapt_slope": 0.5,
+    "cool_adapt_max": 26.0,
     "steady_mode": False,
     "steady_fan": "low",
     "steady_sp": 23.0,

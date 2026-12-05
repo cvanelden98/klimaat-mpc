@@ -217,6 +217,19 @@ def run() -> None:
     ovr = {"target": 20.0, "high": 24.0, "start": now.timestamp(), "until": now.timestamp() + 3600}
     so = build_segments(now, n, 900, rs_a, gs, True, 0, None, ovr)
     assert so[0]["key"].startswith("ovr") and so[0]["low"] == 20.0 and so[0]["high"] == 24.0, "override range"
+    # hot day: the cooling limit follows the outdoor temperature (max 26), mild day unchanged
+    from core.schedule import adapt_cooling
+    for tmax, want in ((22.0, 23.0), (27.0, 23.5), (30.0, 25.0), (36.0, 26.0)):
+        sg = build_segments(now, n, 900, rs_a, gs, True, 0, None, None)
+        adapt_cooling(sg, [tmax] * n, rs_a)
+        hs = {x["high"] for x in sg if x["kind"] == "occupied"}
+        print(f"buiten max {tmax}: koelgrens {sorted(hs)}")
+        assert hs == {want}, (tmax, hs)
+    sg = build_segments(now, n, 900, rs_a, gs, True, 0, None, ovr)
+    adapt_cooling(sg, [36.0] * n, rs_a)
+    assert sg[0]["high"] == 24.0, "override range must not be changed"
+    res_hot = optimise(dict(prob, segments=sg, tout=[33.0] * n, T0=27.0, has_cv=False))
+    print("auto room 33 °C events:", [(e["key"].split(":")[0], e["teff"], e["mode"]) for e in res_hot["events"]][:4])
     print("ALL CHECKS PASSED")
 
 

@@ -710,7 +710,7 @@ class KlimaatManager:
         do_sample = bucket != self.last_sample_bucket
         if do_sample:
             self.last_sample_bucket = bucket
-            self._learn_global(now, g)
+            self._learn_global(now, g, reads)
 
         for aid, room in self.rooms.items():
             r = reads[aid]
@@ -987,12 +987,28 @@ class KlimaatManager:
         return {"t0": t0, "tout": tout, "g3": g3, "ghi": ghi_l, "pv": pv_l, "price": price, "base": base}
 
     # ---------------------------------------------------------------- learning
-    def _learn_global(self, now: datetime, g: dict[str, Any]) -> None:
+    def _learn_global(self, now: datetime, g: dict[str, Any], reads: dict[str, dict[str, Any]]) -> None:
         if g["pv"] is not None:
             self.pv.learn(now.hour, g["ghi"], max(0.0, g["pv"]))
             if g["grid"] is not None:
-                airco_kw = sum((r.now.get("pw") or 0.0) for r in self.rooms.values() if r.now)
-                self.pv.learn_base(now.hour, max(0.0, g["pv"] + g["grid"] - airco_kw))
+                # the rest of the house = P1 + PV - airco. Only learn it when the airco part is
+                # known: an airco that runs with unknown power would be counted as household load
+                # (and make the PV surplus look much smaller than it is)
+                airco_kw = 0.0
+                known = True
+                for aid, room in self.rooms.items():
+                    r = reads.get(aid)
+                    if not room.airco or not r:
+                        continue
+                    pw = r.get("pw")
+                    if pw is None and r.get("pw_q") == "uit":
+                        pw = 0.0
+                    if pw is None and r.get("mode") not in (None, "off"):
+                        known = False
+                        break
+                    airco_kw += pw or 0.0
+                if known:
+                    self.pv.learn_base(now.hour, max(0.0, g["pv"] + g["grid"] - airco_kw))
 
     def _sample_room(self, room: Room, r: dict[str, Any], g: dict[str, Any], now: datetime, bucket: int) -> None:
         if r["T"] is None:

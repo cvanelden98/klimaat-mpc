@@ -35,6 +35,12 @@ GLOBAL_NUMBERS = [
     ("vacation_temp", "Vakantie: min. temperatuur", 5, 20, 0.5, C, "mdi:airplane-takeoff", False),
     ("vacation_cool_max", "Vakantie: max. temperatuur", 24, 35, 0.5, C, "mdi:airplane-landing", True),
     ("override_minutes", "Override-duur", 15, 480, 15, UnitOfTime.MINUTES, "mdi:timer-outline", True),
+    # prices (also in the panel); as entities so an automation can keep them up to date
+    ("fixed_price", "Stroomprijs (als er geen prijssensor is)", 0, 2, 0.0001, "€/kWh", "mdi:cash", True),
+    ("feed_in_price", "Waarde teruglevering nu", -1, 2, 0.0001, "€/kWh", "mdi:transmission-tower-export", True),
+    ("feed_in_price_next", "Waarde teruglevering na einde saldering", -1, 2, 0.0001, "€/kWh",
+     "mdi:transmission-tower-export", True),
+    ("gas_price", "Gasprijs", 0, 5, 0.001, "€/m³", "mdi:fire", True),
 ]
 
 
@@ -83,6 +89,8 @@ class GlobalNumber(_Num):
     def __init__(self, mgr: KlimaatManager, key, name, mn, mx, step, unit, icon, cfg) -> None:
         super().__init__(mgr, None, key)
         self._setup(name, mn, mx, step, unit, icon, cfg)
+        if str(unit).startswith("€"):
+            self._attr_mode = NumberMode.BOX
 
     @property
     def native_value(self) -> float:

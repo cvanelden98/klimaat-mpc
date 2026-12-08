@@ -16,6 +16,7 @@ from homeassistant.helpers import selector as sel
 
 from .const import (
     CONF_AIRCO,
+    CONF_BUSY,
     CONF_CV,
     CONF_GRID,
     CONF_GRID_INVERT,
@@ -36,7 +37,8 @@ from .const import (
     NAME,
 )
 
-GLOBAL_KEYS = [CONF_WEATHER, CONF_OUTDOOR, CONF_PRESENCE, CONF_PRICE, CONF_PV, CONF_GRID, CONF_GRID_INVERT, CONF_PV_KWP]
+GLOBAL_KEYS = [CONF_WEATHER, CONF_OUTDOOR, CONF_PRESENCE, CONF_PRICE, CONF_PV, CONF_GRID, CONF_GRID_INVERT, CONF_PV_KWP,
+               CONF_BUSY]
 ROOM_KEYS = [CONF_AIRCO, CONF_CV, CONF_TEMP, CONF_HUM, CONF_POWER, CONF_WINDOW, CONF_NOMINAL, CONF_RATED_ELEC]
 
 
@@ -62,6 +64,8 @@ def _global_schema(cur: dict[str, Any]) -> vol.Schema:
         vol.Optional(CONF_PV_KWP, default=float(cur.get(CONF_PV_KWP) or 0)): sel.NumberSelector(
             sel.NumberSelectorConfig(min=0, max=50, step=0.1, unit_of_measurement="kWp",
                                      mode=sel.NumberSelectorMode.BOX)),
+        _opt(CONF_BUSY, cur): ent(cfg(domain=["sensor", "binary_sensor", "switch", "input_boolean"],
+                                      multiple=True)),
     })
 
 

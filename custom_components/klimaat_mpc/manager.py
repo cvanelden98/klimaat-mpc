@@ -22,6 +22,7 @@ from homeassistant.util import dt as dt_util
 
 from .const import (
     CONF_AIRCO,
+    CONF_BUSY,
     CONF_CV,
     CONF_GRID,
     CONF_GRID_INVERT,
@@ -52,6 +53,7 @@ from .const import (
     STEP_S,
 )
 from .core.learner import learn_step, offset_step, score_predictions
+from .core.aircopower import AircoPowerEstimator
 from .core.steady import SteadyMemory, build_ladder, ladder_index, room_trend, steady_decide
 from .core.optimizer import optimise
 from .core.price import normalise, parse_prices, price_at
@@ -347,6 +349,7 @@ class KlimaatManager:
         self.settings: dict[str, Any] = dict(DEFAULT_GLOBAL)
         self.rooms: dict[str, Room] = {}
         self.pv = PVForecaster(kwp=float(self.conf.get(CONF_PV_KWP) or 0), base_load_kw=0.4)
+        self.airco_pw = AircoPowerEstimator()  # airco power from the whole-house (P1) meter
         self._store_settings = Store(hass, 1, f"{DOMAIN}.settings")
         self._store_state = Store(hass, 1, f"{DOMAIN}.state")
         self._store_hist = Store(hass, 1, f"{DOMAIN}.history")
@@ -372,6 +375,7 @@ class KlimaatManager:
         state = await self._store_state.async_load() or {}
         hist = await self._store_hist.async_load() or {}
         self.pv.load(state.get("pv"))
+        self.airco_pw = AircoPowerEstimator(state.get("airco_pw"))
         self.home = state.get("home", True)
         self.away_since = state.get("away_since", time.time())
 
@@ -459,6 +463,7 @@ class KlimaatManager:
         })
         await self._store_state.async_save({
             "pv": self.pv.to_dict(),
+            "airco_pw": self.airco_pw.to_dict(),
             "home": self.home,
             "away_since": self.away_since,
             "models": {aid: r.model.to_dict() for aid, r in self.rooms.items()},
@@ -698,14 +703,17 @@ class KlimaatManager:
             await self._fetch_forecast()
         self._update_prices(now)
 
+        reads = {aid: room.read() for aid, room in self.rooms.items()}
+        self._estimate_airco_power(now, now_ts, g, reads)
+
         bucket = int(now_ts // SAMPLE_S)
         do_sample = bucket != self.last_sample_bucket
         if do_sample:
             self.last_sample_bucket = bucket
             self._learn_global(now, g)
 
-        for room in self.rooms.values():
-            r = room.read()
+        for aid, room in self.rooms.items():
+            r = reads[aid]
             room.now = r
             if do_sample:
                 self._sample_room(room, r, g, now, bucket)
@@ -731,6 +739,73 @@ class KlimaatManager:
                        + f" · {active} kamer(s)")
         if now_ts - self.last_save_state > 600:
             await self.async_save()
+
+    # ---------------------------------------------------------------- airco power from P1
+    _BUSY_STATES = {"on", "run", "running", "active", "busy", "washing", "drying", "rinsing", "heating",
+                    "program_running", "programrunning", "cooking", "baking"}
+
+    def _busy_load(self) -> tuple[bool, float]:
+        """(a big consumer without power meter runs, kW of big consumers that do have one)."""
+        busy, kw = False, 0.0
+        ents = self.conf.get(CONF_BUSY) or []
+        if isinstance(ents, str):
+            ents = [ents]
+        for eid in ents:
+            s = self.hass.states.get(eid)
+            if s is None or s.state in BAD:
+                continue
+            unit = str(s.attributes.get("unit_of_measurement") or "")
+            v = _f(s.state)
+            if v is not None and unit in ("W", "kW"):
+                kw += max(0.0, v / 1000.0 if unit == "W" else v)
+            elif v is not None:
+                busy = busy or v > 0  # e.g. programme progress %
+            elif str(s.state).lower() in self._BUSY_STATES:
+                busy = True
+        return busy, kw
+
+    def _estimate_airco_power(self, now: datetime, now_ts: float, g: dict[str, Any],
+                              reads: dict[str, dict[str, Any]]) -> None:
+        """Airco power from the whole-house meter (P1) for rooms without their own power sensor.
+
+        All airco's of the house are assumed on the meter; a multi-split outdoor unit shows up as
+        one load. The estimate goes to the one room whose airco is on (with two on at the same
+        time it is not split). Only "goed"/"redelijk" estimates are given to the learner.
+        """
+        if not self.conf.get(CONF_GRID) or g.get("grid") is None:
+            self.airco_pw.update(now_ts, now.hour, None, False, False, 1.0)
+            return
+        pv = g.get("pv")
+        if pv is None:
+            if (g.get("ghi") or 0) > 5 and self.conf.get(CONF_PV):
+                self.airco_pw.update(now_ts, now.hour, None, False, False, 1.0)
+                return
+            pv = 0.0  # night: many inverters go unavailable
+        house = g["grid"] + max(0.0, pv)
+        busy, other_kw = self._busy_load()
+        house -= other_kw
+        on_rooms = []
+        rated = 0.0
+        for aid, room in self.rooms.items():
+            r = reads[aid]
+            if not room.airco:
+                continue
+            if room.conf.get(CONF_POWER):
+                house -= r.get("pw") or 0.0  # has its own meter: not part of the estimate
+                continue
+            if r.get("mode") not in (None, "off"):
+                on_rooms.append(aid)
+                rated += float(room.conf.get(CONF_RATED_ELEC) or 1.0)
+        est, q = self.airco_pw.update(now_ts, now.hour, max(0.0, house), bool(on_rooms), busy, rated or 1.0)
+        g["airco_pw"], g["airco_pw_q"] = est, q
+        for aid, room in self.rooms.items():
+            if not room.airco or room.conf.get(CONF_POWER):
+                continue
+            r = reads[aid]
+            r["pw_est"] = est if aid in on_rooms or q == "uit" else 0.0
+            r["pw_q"] = q
+            if len(on_rooms) == 1 and aid in on_rooms and q in ("goed", "redelijk"):
+                r["pw"] = est  # the learner derives airco activity from this
 
     # ---------------------------------------------------------------- global inputs
     def read_global(self, now: datetime) -> dict[str, Any]:

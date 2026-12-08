@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -22,6 +22,9 @@ CONF_PV = "pv_power_sensor"
 CONF_GRID = "grid_power_sensor"
 CONF_GRID_INVERT = "grid_invert"
 CONF_PV_KWP = "pv_kwp"
+# big consumers (status or power entities, e.g. the dishwasher): while they run, the airco power is
+# not estimated from the whole-house (P1) meter
+CONF_BUSY = "busy_entities"
 CONF_ROOMS = "rooms"
 
 # room config

@@ -12,7 +12,8 @@
           "pv_power_sensor": "Vermogen zonnepanelen",
           "grid_power_sensor": "Netvermogen (positief = afname)",
           "grid_invert": "Teken netvermogen omdraaien (positief = teruglevering)",
-          "pv_kwp": "Piekvermogen zonnepanelen (0 = zelf leren)"
+          "pv_kwp": "Piekvermogen zonnepanelen (0 = zelf leren)",
+          "busy_entities": "Grote verbruikers (bijv. vaatwasser-status of vermogen): tijdens gebruik schat MPC het airco-verbruik niet"
         }
       }
     },
@@ -39,7 +40,8 @@
           "pv_power_sensor": "Vermogen zonnepanelen",
           "grid_power_sensor": "Netvermogen (positief = afname)",
           "grid_invert": "Teken netvermogen omdraaien",
-          "pv_kwp": "Piekvermogen zonnepanelen (0 = zelf leren)"
+          "pv_kwp": "Piekvermogen zonnepanelen (0 = zelf leren)",
+          "busy_entities": "Grote verbruikers (bijv. vaatwasser-status of vermogen): tijdens gebruik schat MPC het airco-verbruik niet"
         }
       },
       "room_pick": {

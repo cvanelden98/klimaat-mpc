@@ -42,6 +42,15 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
 - **Nacht/afwezig met "MPC mag airco uitzetten":** is de kamer warmer dan het geplande nachtniveau, dan
   gaat de airco echt **uit** (hij zou anders alleen stand-by staan) en pas weer aan op dat niveau zodra
   de kamer daar is. Dat bespaart, en juist in die uit-periode leert MPC hoe snel het huis afkoelt.
+- **Airco-verbruik uit de P1-meter (geschat):** heeft de airco geen eigen vermogensmeter maar is er een
+  P1-meter (*Netvermogen*), dan schat MPC het airco-verbruik als *verbruik huis − rest van het huis*.
+  Die rest (stand-by, koelkast …) leert hij per uur uit momenten dat de airco uit staat, en 's nachts
+  ook uit de stille momenten waarin de airco even pauzeert. Terwijl een grote verbruiker draait (stel
+  bij *Grote verbruikers* bijv. de status van de vaatwasser in) wordt niet geschat; een uitschieter
+  boven wat de airco kan trekken (waterkoker) telt niet mee. Alleen betrouwbare schattingen ('s nachts,
+  of kort na een uit-periode) gaan naar het leren: daarmee ziet MPC wanneer de airco echt draait en hoe
+  hard. Sensor *Airco-vermogen (geschat uit P1)* met kwaliteit als attribuut. Een multi-split telt als
+  één verbruiker; staan twee binnenunits tegelijk aan, dan krijgt geen van beide kamers de schatting.
 - **HomeKit-klaar**: per kamer een `climate`-entiteit met Uit / Verwarmen / Koelen / Automatisch
   ("houd tussen 21 en 23"), ventilatorsnelheid, zwenken en ventilatormodus (gespiegeld van de airco),
   vochtigheid. Een temperatuur of bereik instellen vanuit HomeKit = override van 1 uur (instelbaar).

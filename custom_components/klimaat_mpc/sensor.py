@@ -11,6 +11,7 @@ from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.util import dt as dt_util
 
+from .const import CONF_GRID
 from .entity import KlimaatEntity, controlled_rooms
 from .manager import KlimaatManager, Room
 
@@ -74,12 +75,21 @@ GLOBAL_SENSORS: list[dict[str, Any]] = [
          next((x for x in m.rooms.values() if x.plan_inputs), None))},
     {"key": "irradiance", "name": "Geschatte zoninstraling", "unit": "W/m²",
      "dc": SensorDeviceClass.IRRADIANCE, "value": lambda m: round((m.global_now or {}).get("ghi") or 0)},
+    {"key": "airco_power_est", "name": "Airco-vermogen (geschat uit P1)", "unit": UnitOfPower.KILO_WATT,
+     "dc": SensorDeviceClass.POWER, "p1": True,
+     "value": lambda m: m.airco_pw.est,
+     "attrs": lambda m: {
+         "kwaliteit": m.airco_pw.quality,
+         "rest_van_huis_kw": None if m.airco_pw.ref is None else round(m.airco_pw.ref, 3),
+         "uren_rustverbruik_geleerd": m.airco_pw.learned_hours(),
+     }},
 ]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEntitiesCallback) -> None:
     mgr: KlimaatManager = entry.runtime_data
-    ents: list[SensorEntity] = [GlobalSensor(mgr, d) for d in GLOBAL_SENSORS]
+    ents: list[SensorEntity] = [GlobalSensor(mgr, d) for d in GLOBAL_SENSORS
+                                if not d.get("p1") or mgr.conf.get(CONF_GRID)]
     for room in controlled_rooms(mgr):
         for d in ROOM_SENSORS:
             if d.get("airco") and not room.airco:
@@ -122,5 +132,15 @@ class GlobalSensor(_Base):
     def native_value(self) -> Any:
         try:
             return self._d["value"](self.mgr)
-        except (KeyError, IndexError, TypeError, ValueError):
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            return None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any] | None:
+        f = self._d.get("attrs")
+        if f is None:
+            return None
+        try:
+            return f(self.mgr)
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
             return None

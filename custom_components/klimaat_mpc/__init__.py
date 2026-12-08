@@ -51,6 +51,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         async_register_websocket(hass)
         hass.data[DOMAIN]["ws"] = True
     await _register_panel(hass)
+    _register_services(hass)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     _remove_stale_devices(hass, entry, mgr)
@@ -98,3 +99,60 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             frontend.async_remove_panel(hass, PANEL_URL)
             data["panel"] = False
     return ok
+
+
+def _register_services(hass: HomeAssistant) -> None:
+    """klimaat_mpc.geschiedenis: the recorded room history (what the panel graph shows) as data,
+    averaged per interval, so it can be read by scripts, assistants and the like."""
+    import time as _time
+
+    import voluptuous as vol
+    from homeassistant.core import ServiceCall, ServiceResponse, SupportsResponse
+    from homeassistant.helpers import config_validation as cv
+    from homeassistant.util import dt as _dt
+
+    if hass.services.has_service(DOMAIN, "geschiedenis"):
+        return
+
+    async def _history(call: ServiceCall) -> ServiceResponse:
+        mgr = hass.data.get(DOMAIN, {}).get("manager")
+        if mgr is None:
+            return {"kamers": {}}
+        hours = float(call.data.get("uren", 24))
+        step = max(5, int(call.data.get("interval_minuten", 15))) * 60
+        want = call.data.get("kamer")
+        since = _time.time() - hours * 3600
+        out: dict = {}
+        for aid, room in mgr.rooms.items():
+            if want and want not in (aid, room.name):
+                continue
+            buckets: dict[int, list] = {}
+            for h in room.history:
+                if h[0] < since:
+                    continue
+                buckets.setdefault(int(h[0] // step) * step, []).append(h)
+            rows = []
+            for b in sorted(buckets):
+                hs = buckets[b]
+
+                def avg(i: int, hs=hs):
+                    v = [x[i] for x in hs if len(x) > i and x[i] is not None]
+                    return round(sum(v) / len(v), 2) if v else None
+
+                rows.append({
+                    "tijd": _dt.as_local(_dt.utc_from_timestamp(b)).strftime("%d-%m %H:%M"),
+                    "kamer": avg(1), "buiten": avg(3), "airco_stand": avg(4), "doel": avg(5),
+                    "plan": avg(6), "airco_kw": avg(11), "cv": round(sum(1 for x in hs if x[8]) / len(hs), 2),
+                })
+            out[room.name] = rows
+        return {"kamers": out}
+
+    hass.services.async_register(
+        DOMAIN, "geschiedenis", _history,
+        schema=vol.Schema({
+            vol.Optional("kamer"): cv.string,
+            vol.Optional("uren", default=24): vol.All(vol.Coerce(float), vol.Range(min=1, max=168)),
+            vol.Optional("interval_minuten", default=15): vol.All(vol.Coerce(int), vol.Range(min=5, max=240)),
+        }),
+        supports_response=SupportsResponse.ONLY,
+    )

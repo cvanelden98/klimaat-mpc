@@ -1220,6 +1220,7 @@ class KlimaatManager:
                      and r["T"] is not None and r["T"] > float(ev["teff"]) + 0.3)
             if floor:
                 room.locked["floor"] = True
+                room.locked["floor_used"] = True
                 txt = self._describe(room, dict(ev, mode="off"), None) + \
                     f" (weer aan op heat {sp:.1f} °C zodra de kamer {float(ev['teff']):.1f} °C is)"
             if room.airco:
@@ -1237,6 +1238,30 @@ class KlimaatManager:
             room.emerg_since = None
             room.replan = True
             lk = room.locked
+
+        # --- late night-off: the transition did not switch off (room was not yet clearly warmer,
+        # restart, "Constant draaien" handing over), but the room is well above the night level:
+        # the airco only idles/pulses on its setpoint, so switch it off once per segment
+        if (lk and not lk.get("floor") and not lk.get("floor_used") and not paused and room.airco
+                and lk.get("kind") == "setback" and lk.get("mode") == "heat" and lk.get("sp") is not None
+                and lk.get("teff") is not None and room.settings.get("setback_mode") == "optimal"
+                and r["T"] is not None and r["mode"] == "heat" and now_ts - float(lk.get("ts") or 0) > 600):
+            if r["T"] > float(lk["teff"]) + 0.6:
+                lk.setdefault("warm_since", now_ts)
+                if now_ts - lk["warm_since"] >= 1200:
+                    lk["floor"] = True
+                    lk["floor_used"] = True
+                    txt = (f"Kamer {r['T']:.1f} °C is ruim boven het nachtniveau → airco uit "
+                           f"(weer aan op heat {lk['sp']:.1f} °C zodra de kamer {float(lk['teff']):.1f} °C is)")
+                    if active:
+                        if await self._airco_call(room, sp=None, mode="off"):
+                            room.changes.append(now_ts)
+                        room.add_log(txt, True, "plan")
+                    else:
+                        room.add_log("Zou instellen: " + txt, False, "advice")
+                    room.replan = True
+            else:
+                lk.pop("warm_since", None)
 
         # --- night off until the night level is reached, then heat on that level (one more beep)
         if lk and lk.get("floor") and not paused and r["T"] is not None and room.airco:

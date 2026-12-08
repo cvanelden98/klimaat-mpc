@@ -63,6 +63,21 @@ def _act_info(s: dict[str, Any], rated_kw: float) -> tuple[float, float, bool]:
     return 0.0, 0.0, False
 
 
+def _idle_by_offset(model: RoomModel, s: dict[str, Any]) -> tuple[float, float, bool]:
+    """Activity of a sample without action/power info, judged from the learned setpoint offset:
+    known idle if the room is clearly past the temperature the airco steers to."""
+    sp, mode, T, To = s.get("sp"), s.get("mode"), s.get("T"), s.get("To")
+    if sp is None or T is None or To is None or mode not in ("heat", "cool"):
+        return 0.0, 0.0, False
+    margin = 0.6 if model.offset.count(mode) >= 30 else 1.0
+    teff = model.offset.achieved(sp, To, mode)
+    if mode == "heat" and T > teff + margin:
+        return 0.0, 0.0, True
+    if mode == "cool" and T < teff - margin:
+        return 0.0, 0.0, True
+    return 0.0, 0.0, False
+
+
 def learn_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: float = 1.0) -> dict[str, Any]:
     """Process the newest window of samples. Returns diagnostics."""
     info: dict[str, Any] = {"learned": []}
@@ -91,7 +106,16 @@ def learn_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: fl
     # An inverter that holds the setpoint compensates exactly the losses, which makes the
     # passive physics unidentifiable.  Learn the passive model only from free-floating windows
     # (airco idle/off, CV off): night setback, solar heating, airco off periods.
-    if known and abs(slope) < 8 and heat + cool < 0.02 and cv == 0:
+    # Without a reliable hvac_action or a power reading the airco's activity is unknown, but a
+    # room that is clearly above what the airco heats to (learned offset) means the unit idles:
+    # "heat at a low setpoint" then counts as free-floating too.
+    known_passive = known
+    if not known:
+        acts_p = [a if a[2] else _idle_by_offset(model, s) for a, s in zip(acts, win)]
+        known_passive = all(a[2] for a in acts_p) and sum(a[0] + a[1] for a in acts_p) == 0
+        if known_passive:
+            info["idle_by"] = "offset"
+    if known_passive and abs(slope) < 8 and heat + cool < 0.02 and cv == 0:
         err = model.learn_passive(slope, Tm, To, g, 0.0, 0.0, 0.0)
         info["learned"].append("passief")
         info["passive_err"] = err

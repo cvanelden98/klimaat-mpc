@@ -254,6 +254,19 @@ def run() -> None:
     # turning back: one small step only
     a, ni, _, _ = steady_decide(smp(19.6, -0.4), t0, 20.0, dict(st, last_dir=-1), 5, 12)
     assert a == "adjust" and ni == 6, (a, ni)
+
+    # airco without action/power info on heat at a low setpoint, room clearly warmer: free-floating
+    m2 = RoomModel()
+    base = 1_700_000_000
+    def night(T0, sp):
+        return [{"t": base + k * 300, "T": T0 - 0.05 * k, "To": 3.0, "g": (0, 0, 0), "sp": sp, "mode": "heat",
+                 "act": None, "cv": 0, "pw": None, "win": 0} for k in range(12)]
+    off = m2.offset.achieved(17.5, 3.0, "heat")
+    info = learn_step(m2, night(off + 2.0, 17.5))
+    assert "passief" in info["learned"] and info.get("idle_by") == "offset", info
+    n_before = m2.passive.count
+    info = learn_step(m2, night(off + 0.3, 17.5))
+    assert "passief" not in info["learned"] and m2.passive.count == n_before, info
     print("ALL CHECKS PASSED")
 
 

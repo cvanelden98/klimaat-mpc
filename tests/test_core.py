@@ -234,7 +234,8 @@ def run() -> None:
     # Constant draaien: 0.5 K ladder and the fine control decision
     from core.steady import build_ladder, steady_decide
     lad = build_ladder("low", ["auto", "low", "medium", "high"], 3.0, 0.5)
-    assert lad[0] == ("low", -1.0) and ("low", 2.5) in lad and lad[-1] == ("medium", 3.0), lad
+    assert lad[0] == ("low", 1.0) and ("low", 2.5) in lad and lad[-1] == ("medium", 3.0), lad
+    assert all(d >= 1.0 for _, d in lad), "setpoint never below target+1 (airco would switch off)"
     assert len(build_ladder("low", ["low", "medium"], 3.0, 1.0)) < len(lad), "1 K airco: coarser ladder"
     t0 = 1_000_000.0
 

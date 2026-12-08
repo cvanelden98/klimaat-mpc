@@ -2,7 +2,7 @@
 
 A setting is a step (0.5 K, or 1 K for airco's without half degrees) on a ladder from little
 heat to much heat:
-    (base fan, target-1) ... (base fan, target+D), then (next fan, target+D-2) ... (next fan, target+D),
+    (silent, target+1), (base fan, target+1) ... (base fan, target+D), then (next fan, target+D-2) ... (next fan, target+D),
     up to medium
 where D = steady setpoint - target (e.g. 23 - 20 = 3). Every hour the room stays on target with a
 setting, that setting is recorded together with the outdoor temperature and the sun. Next time the
@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 FAN_ORDER = ["silent", "low", "medium", "high", "turbo"]
+MIN_DSP = 1.0  # Constant draaien: setpoint at least this much above the target (airco keeps running)
 MAX_FAN = "medium"  # Constant draaien never goes above medium (noise)
 MAX_RECORDS = 300
 
@@ -34,13 +35,21 @@ def build_ladder(base_fan: str, available: list[str], d_max: float, step: float 
         n = int(round((b - a) / step))
         return [round(a + i * step, 1) for i in range(n + 1)]
 
-    ladder = [(base, d) for d in rng(-1.0, d_max)]
+    # never below target + MIN_DSP: lower and an airco that already heats warmer than its setting
+    # (common: +1..1.5 K) simply switches off, and the room then drops >1 K/h. Less heat comes from
+    # a quieter fan instead.
+    lo = min(MIN_DSP, d_max)
+    ladder = []
+    for f in avail[:avail.index(base)]:
+        if f == "silent":
+            ladder.append((f, lo))
+    ladder += [(base, d) for d in rng(lo, d_max)]
     for f in avail[avail.index(base) + 1:]:
         if FAN_ORDER.index(f) > FAN_ORDER.index(MAX_FAN):
             break
         # a stronger fan with a somewhat lower setpoint still gives more heat than the base fan
         # flat out; the lower setpoint lets it hold the room without overshooting
-        for d in rng(max(0.0, d_max - 2.0), d_max):
+        for d in rng(max(lo, d_max - 2.0), d_max):
             ladder.append((f, d))
     return ladder
 
@@ -104,7 +113,9 @@ def steady_decide(samples: list[dict[str, Any]], now_ts: float, target: float, s
         return "hold", i, dev, exp
     if now_ts - st.get("last_adj", 0) < (1200 if abs(dev) > 0.6 else SETTLE_S):
         return "hold", i, dev, exp
-    steps = max(1, min(3, int(round(abs(exp) / 0.25))))
+    # one airco step (0.5 K) at a time; two only when the room itself is clearly off (not just its
+    # trend: right after pre-heating the room still rises for a while and then levels out)
+    steps = 2 if abs(dev) > 0.6 else 1
     direction = -1 if exp > 0 else 1
     if st.get("last_dir") == -direction:
         # turning back after the previous step: the right setting lies in between. Step back

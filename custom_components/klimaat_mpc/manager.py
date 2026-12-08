@@ -1437,7 +1437,10 @@ class KlimaatManager:
             if action != "adjust":
                 why = {"stop_big": f"afwijking {dev:+.1f} K", "stop_warm": "blijft te warm",
                        "stop_cold": "blijft te koud"}[action]
-                room.steady_retry = now_ts + 2700  # do not start again right away
+                # do not start again right away when it was too warm; when the room got too cold the
+                # normal control takes over at once and Constant draaien may start again as soon as
+                # the room is back on temperature
+                room.steady_retry = now_ts + (2700 if action == "stop_warm" else 0)
                 await self._steady_stop(room, why, active, True, True)
                 return False
             sp, fan, _ = await self._steady_apply(room, ladder, new_i, target, now_ts)

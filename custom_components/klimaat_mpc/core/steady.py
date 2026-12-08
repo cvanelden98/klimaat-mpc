@@ -23,6 +23,9 @@ MAX_RECORDS = 300
 def build_ladder(base_fan: str, available: list[str], d_max: float, step: float = 0.5) -> list[tuple[str, float]]:
     """Steps (fan, setpoint offset vs target), from least to most heat, in airco steps (0.5 K)."""
     avail = [f for f in FAN_ORDER if f in [a.lower() for a in available]]
+    if not avail:
+        # airco not loaded yet (fan modes unknown, e.g. right after a restart): assume the usual set
+        avail = ["silent", "low", "medium"]
     base = base_fan.lower() if base_fan.lower() in avail else ("low" if "low" in avail else avail[0])
     step = 1.0 if step >= 0.99 else 0.5
     d_max = max(1.0, round(float(d_max) / step) * step)

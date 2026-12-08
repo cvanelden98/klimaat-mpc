@@ -237,10 +237,15 @@ class KlimaatMpcPanel extends HTMLElement {
       <div class="content"><div class="wrap">${this._error && d ? `<div class="card err">${esc(this._error)}</div>` : ""}${body}</div></div>`;
     const mb = root.querySelector("ha-menu-button");
     if (mb) { mb.hass = this._hass; mb.narrow = this._narrow; }
-    const c = root.querySelector(".content");
-    if (c) c.scrollTop = scrollY;
     root.querySelectorAll("details[data-id]").forEach((el) => { if (this._open.has(el.dataset.id)) el.open = true; });
     this._bindCharts();
+    // restore the scroll position only now: before the charts are drawn the page is shorter and
+    // the browser would clamp it (the "jumping" screen while working with the charts)
+    const c = root.querySelector(".content");
+    if (c) {
+      c.scrollTop = scrollY;
+      if (c.scrollTop !== scrollY) requestAnimationFrame(() => { c.scrollTop = scrollY; });
+    }
   }
 
   // group rooms (already sorted by floor level) under their floor; name "" = no heading needed
@@ -399,9 +404,10 @@ class KlimaatMpcPanel extends HTMLElement {
     if (!rooms.length) {
       html += `<div class="card empty"><b>Nog geen kamers met een airco of CV</b><div class="muted">Koppel een klimaat-entiteit via Instellingen → Apparaten & diensten → Klimaat MPC → Configureren → Kamer koppelen.</div></div>`;
     }
-    html += floors.map((f) => `
+    // floors flow next to each other on wide screens (each takes room for its own cards)
+    html += `<div class="floors">${floors.map((f) => `<section class="floor-sec" style="--n:${f.rooms.length}">
       ${f.name ? `<h2 class="floor">${esc(f.name)}</h2>` : ""}
-      <div class="grid">${f.rooms.map((r) => this._roomCard(r, d)).join("")}</div>`).join("");
+      <div class="grid">${f.rooms.map((r) => this._roomCard(r, d)).join("")}</div></section>`).join("")}</div>`;
     if (hiddenCount) {
       html += `<div class="center"><button class="ghost" data-act="show-hidden">${this._showHidden ? "Verberg" : "Toon"} ${hiddenCount} verborgen kamer(s)</button>
         <div class="muted small">Kamers zonder airco/CV zijn standaard verborgen. Aanpassen kan bij Instellingen.</div></div>`;
@@ -1054,9 +1060,11 @@ h4 { font-size:11.5px; text-transform:uppercase; letter-spacing:.08em; color: va
 .tv { font-size:22px; font-weight:650; letter-spacing:-.02em; }
 .ts { font-size:11.5px; color: var(--secondary-text-color); }
 /* rooms */
+.floors { display:flex; flex-wrap:wrap; gap:0 16px; align-items:flex-start; }
+.floor-sec { flex: var(--n) 1 calc(var(--n) * 356px - 16px); min-width:0; }
 .grid { display:grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap:16px; }
 .grid .card { margin:0; }
-.room { display:flex; flex-direction:column; gap:12px; position:relative; overflow:hidden; transition: box-shadow .25s, transform .25s; animation: rise .35s ease both; }
+.room { display:flex; flex-direction:column; gap:12px; position:relative; overflow:hidden; transition: box-shadow .25s, transform .25s; }
 .room::before { content:""; position:absolute; left:0; right:0; top:0; height:120px; pointer-events:none; opacity:.14;
   background: linear-gradient(180deg, var(--room-tint, var(--ok)), transparent); }
 .room > * { position:relative; }
@@ -1184,12 +1192,12 @@ details:not(.acc) summary { cursor:pointer; font-weight:600; }
 .help p { font-size:14px; line-height:1.6; margin:6px 0; }
 .help li { margin:4px 0; }
 /* charts */
-.chart { position:relative; width:100%; overflow:hidden; touch-action: pan-y; user-select:none; -webkit-user-select:none; cursor: grab; }
+.chart { position:relative; width:100%; min-height:200px; overflow:hidden; overflow-anchor:none; touch-action: pan-y; user-select:none; -webkit-user-select:none; cursor: grab; }
 .chart.dragging { cursor: grabbing; }
 .chart.dragging .tip, .chart.dragging .hover { display:none !important; }
 .subchart { margin-top:6px; border-top:1px dashed var(--line); padding-top:4px; position:relative; }
 .sublbl { position:absolute; left:44px; top:6px; font-size:11px; color: var(--secondary-text-color); z-index:1; pointer-events:none; }
-.fc-card { border-color: color-mix(in srgb, var(--acc) 45%, transparent); animation: rise .3s ease both; }
+.fc-card { border-color: color-mix(in srgb, var(--acc) 45%, transparent); }
 .fc-head { display:flex; justify-content:space-between; align-items:center; gap:8px; }
 .fc-sum { display:flex; gap:8px; flex-wrap:wrap; font-size:12.5px; margin:6px 0 10px; color: var(--secondary-text-color); }
 .fc-sum span { background: var(--soft); padding:5px 11px; border-radius:999px; }

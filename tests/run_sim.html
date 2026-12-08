@@ -1,0 +1,34 @@
+<!doctype html><html><head><meta charset="utf-8"><title>sim</title>
+<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script></head>
+<body><pre id="out">loading...</pre>
+<script>
+// Runs a test that needs the whole integration (Home Assistant stubbed), e.g. ?t=sim_steady.py
+const FILES = ['climate.py','config_flow.py','const.py','entity.py','manager.py','number.py','select.py','sensor.py',
+  'switch.py','time.py','websocket.py','__init__.py','core/learner.py','core/offset.py','core/optimizer.py',
+  'core/price.py','core/pv.py','core/rls.py','core/schedule.py','core/solar.py','core/steady.py','core/thermal.py',
+  'core/__init__.py'];
+window.RESULT = null;
+async function main(){
+  const out = document.getElementById('out');
+  const py = await loadPyodide({stdout: s => out.textContent += s + "\n", stderr: s => out.textContent += "ERR " + s + "\n"});
+  out.textContent = "";
+  py.FS.mkdirTree('/w/custom_components/klimaat_mpc/core'); py.FS.mkdirTree('/w/tests');
+  py.FS.writeFile('/w/custom_components/__init__.py', '');
+  for (const f of FILES) {
+    const t = await (await fetch('/custom_components/klimaat_mpc/' + f + '?v=' + Date.now())).text();
+    py.FS.writeFile('/w/custom_components/klimaat_mpc/' + f, t);
+  }
+  const q = new URLSearchParams(location.search);
+  const test = q.get('t') || 'sim_steady.py';
+  const args = (q.get('a') || '').split(',').filter(Boolean);
+  py.FS.writeFile('/w/tests/' + test, await (await fetch('/tests/' + test + '?v=' + Date.now())).text());
+  try {
+    // the simulated coroutines never really wait: drive them synchronously (no nested event loop)
+    await py.runPythonAsync("import asyncio\ndef _run(c):\n    try:\n        c.send(None)\n    except StopIteration as e:\n        return e.value\n    raise RuntimeError('coroutine suspended')\nasyncio.run = _run");
+    await py.runPythonAsync("import sys, runpy; sys.argv=['t','/w'] + " + JSON.stringify(args) +
+      "; runpy.run_path('/w/tests/" + test + "', run_name='__main__')");
+    window.RESULT = 'ok';
+  } catch(e) { out.textContent += "\nEXC " + e; window.RESULT = 'fail'; }
+}
+main();
+</script></body></html>

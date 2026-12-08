@@ -25,17 +25,23 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
 - **Koelgrens volgt de buitentemperatuur:** op hete dagen gaat de bovengrens omhoog (standaard
   +0,5 °C per graad dat het buiten warmer wordt dan 26 °C, tot max. 26 °C), dus bij 30 °C buiten
   koelt hij tot 25 i.p.v. 23. Per kamer aan/uit en instelbaar; een override blijft zoals ingesteld.
-- **Constant draaien (optioneel, per kamer):** overdag, zodra de kamer 30 min stabiel op temperatuur is,
-  zet MPC de airco op een vaste hoge stand (standaard heat 23 °C) met een vaste ventilator (standaard
-  *low*). De airco draait dan rustig door in plaats van aan/uit te schakelen met wisselende snelheden.
-  MPC **onthoudt** elk uur dat de kamer stabiel bleef welke stand dat deed, bij welke buitentemperatuur
-  en zon, en begint de volgende keer (ook volgend jaar) direct met de stand die bij dat weer werkte;
-  onbekend weer wordt afgeleid uit wat hij al weet. Bijsturen hooguit 1× per uur (naar de geleerde
-  stand voor het huidige weer, of één stap: stand ±1 °C / ventilator low↔medium); bij >1 °C afwijking,
-  's avonds, bij een override of handmatige bediening gaat hij terug naar normaal (ventilator auto) en
-  start later vanzelf opnieuw. Uitzetten (schakelaar *Constant draaien* of de knop *Uit* op de
+- **Constant draaien (optioneel, per kamer):** overdag, zodra de kamer op temperatuur is (bijv. direct
+  na het voorverwarmen), zet MPC de airco op een vaste stand (standaard heat 23 °C) met een vaste
+  ventilator (standaard *low*). De airco draait dan rustig door in plaats van aan/uit te schakelen met
+  wisselende snelheden. MPC **onthoudt** elk uur dat de kamer stabiel bleef welke stand dat deed, bij
+  welke buitentemperatuur en zon, en begint de volgende keer (ook volgend jaar) direct met de stand die
+  bij dat weer werkte; onbekend weer wordt afgeleid uit wat hij al weet. **Bijregelen** in stappen van
+  0,5 °C: hij kijkt naar de afwijking én de trend (waar is de kamer over 45 min?) en grijpt pas in als
+  die buiten ±0,25 °C dreigt te komen, minstens 10 min achter elkaar, en niet binnen 40 min na de
+  vorige wijziging. Een duidelijk verkeerde stand wordt in één keer rechtgezet (tot 1,5 °C); draait hij
+  terug, dan ligt de juiste stand tussen twee standen in en wordt de band iets ruimer (minder piepjes).
+  Bij >1 °C afwijking (CV, bezoek, deur open), 's avonds, bij een override of handmatige bediening gaat
+  hij terug naar normaal (ventilator auto) en start later vanzelf opnieuw. Uitzetten (schakelaar *Constant draaien* of de knop *Uit* op de
   kamerkaart) = direct terug naar het normale gedrag. Tijdens constant draaien leert MPC geen
   airco-afwijking (die stand zegt niets over de normale regeling).
+- **Nacht/afwezig met "MPC mag airco uitzetten":** is de kamer warmer dan het geplande nachtniveau, dan
+  gaat de airco echt **uit** (hij zou anders alleen stand-by staan) en pas weer aan op dat niveau zodra
+  de kamer daar is. Dat bespaart, en juist in die uit-periode leert MPC hoe snel het huis afkoelt.
 - **HomeKit-klaar**: per kamer een `climate`-entiteit met Uit / Verwarmen / Koelen / Automatisch
   ("houd tussen 21 en 23"), ventilatorsnelheid, zwenken en ventilatormodus (gespiegeld van de airco),
   vochtigheid. Een temperatuur of bereik instellen vanuit HomeKit = override van 1 uur (instelbaar).

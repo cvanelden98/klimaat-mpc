@@ -68,11 +68,16 @@ T, t = 20.0, 0.0
 UA = 0.075  # kW/K -> 1.125 kW loss at 20 vs 5
 C = 1.2     # kWh/K
 log = []
-async def run(hours, To=5.0, extra=0.0, stop_at=None):
+import math
+async def run(hours, To=5.0, extra=0.0, stop_at=None, swing=0.0, visit=None):
     global T, t
     for k in range(int(hours * 60)):
         q = airco_kw(T)
-        T += (q + extra - UA * (T - To)) / C / 60
+        # outdoor temperature rises towards the afternoon and drops again (±swing)
+        to = To + swing * math.sin(math.pi * k / (hours * 60))
+        mgr.global_now = {"To": to, "ghi": 0.0}
+        ex = extra + (0.6 if visit and visit[0] * 60 <= k < visit[1] * 60 else 0.0)
+        T += (q + ex - UA * (T - to)) / C / 60
         t += 60
         if k % 5 == 0:
             room.samples.append({"t": t, "T": T}); room.samples[:] = room.samples[-48:]
@@ -82,27 +87,40 @@ async def run(hours, To=5.0, extra=0.0, stop_at=None):
         await mgr._steady(room, r, t, True, room.locked, False)
         if k % 30 == 0:
             log.append((round(t/3600, 1), round(T, 2), hass.airco.attributes["temperature"], hass.airco.attributes["fan_mode"], bool(room.steady.get("active"))))
-async def day(To, hours=8):
+async def day(To, hours=10, swing=0.0, visit=None):
     """One day segment: start from the normal setting, run, end of day."""
-    global T
+    global T, t
     room.locked = {"key": f"occ:{To}:{len(days)}", "kind": "occupied", "mode": "heat", "sp": 21.0}
     hass.airco.state = "heat"; hass.airco.attributes.update({"temperature": 21.0, "fan_mode": "auto"})
     mgr.global_now = {"To": To, "ghi": 0.0}
     room.logs.clear(); log.clear(); n0 = len(hass.calls)
-    await run(hours, To=To)
+    await run(hours, To=To, swing=swing, visit=visit)
     days.append(To)
-    temps = [x[1] for x in log[4:]]
+    temps = [x[1] for x in log[2:]]
+    rms = (sum((v - 20.0) ** 2 for v in temps) / len(temps)) ** 0.5
     start = next((l for l in room.logs if l.startswith("Constant draaien:")), "-")
     adj = sum(1 for l in room.logs if "bijgestuurd" in l or "gestopt" in l)
-    print(f"buiten {To:>4} °C | kamer {min(temps):.2f}–{max(temps):.2f} | bijsturingen {adj} | "
+    extra = f" swing ±{swing}" if swing else ""
+    extra += f" bezoek {visit[0]}-{visit[1]}u" if visit else ""
+    print(f"buiten {To:>4} °C{extra} | kamer {min(temps):.2f}–{max(temps):.2f} (rms {rms:.2f}) | bijsturingen {adj} | "
           f"airco-commando's {len(hass.calls)-n0} | start: {start.split('→')[-1].strip() if start != '-' else '-'}")
+    if "-v" in sys.argv:
+        for l in room.logs: print("     ", l)
     room.locked = {"key": "night", "kind": "setback", "mode": "heat", "sp": 19.0}
     await mgr._steady(room, {"T": T, "available": True, "mode": "heat", "sp": 23.0, "act": None}, t, True, room.locked, False)
     T = 20.0
+    t += 14 * 3600  # night: the next day starts with a fresh 24 h change budget
+    room.samples.clear()
 days = []
 async def main():
     for To in [5, 5, 0, 0, 5, -4, -4, 10, 10, 0, -6, 2, 8]:
         await day(To)
-        if "-v" in sys.argv and To == 10: print("   ", room.logs)
+    print("-- wisselend weer / bezoek")
+    await day(3, swing=4.0)
+    await day(3, swing=4.0)
+    await day(5, visit=(4, 6))
     print("geleerd:", [(r["To"], r["fan"], r["dsp"], round(r["n"],1)) for r in room.steady_mem.records])
+    # summary for the test runner
+    tot = len(hass.calls)
+    print(f"totaal airco-commando's: {tot}")
 asyncio.run(main())

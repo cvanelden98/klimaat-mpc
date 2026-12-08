@@ -230,6 +230,30 @@ def run() -> None:
     assert sg[0]["high"] == 24.0, "override range must not be changed"
     res_hot = optimise(dict(prob, segments=sg, tout=[33.0] * n, T0=27.0, has_cv=False))
     print("auto room 33 °C events:", [(e["key"].split(":")[0], e["teff"], e["mode"]) for e in res_hot["events"]][:4])
+
+    # Constant draaien: 0.5 K ladder and the fine control decision
+    from core.steady import build_ladder, steady_decide
+    lad = build_ladder("low", ["auto", "low", "medium", "high"], 3.0, 0.5)
+    assert lad[0] == ("low", -1.0) and ("low", 2.5) in lad and lad[-1] == ("medium", 3.0), lad
+    assert len(build_ladder("low", ["low", "medium"], 3.0, 1.0)) < len(lad), "1 K airco: coarser ladder"
+    t0 = 1_000_000.0
+
+    def smp(T0, slope_kh, n=10):
+        return [{"t": t0 - (n - 1 - j) * 300, "T": T0 + slope_kh * (j - (n - 1)) * 300 / 3600} for j in range(n)]
+
+    st = {"last_adj": t0 - 7200, "out_since": t0 - 900}
+    assert steady_decide(smp(20.05, 0.0), t0, 20.0, dict(st), 5, 12)[0] == "hold", "on target -> hold"
+    a, ni, dev, exp = steady_decide(smp(20.3, 0.4), t0, 20.0, dict(st), 5, 12)
+    assert a == "adjust" and ni < 5, (a, ni, dev, exp)
+    a, ni, _, _ = steady_decide(smp(19.7, -0.3), t0, 20.0, dict(st), 5, 12)
+    assert a == "adjust" and ni > 5, (a, ni)
+    # too soon after the previous change: wait (fewer beeps)
+    assert steady_decide(smp(20.3, 0.4), t0, 20.0, dict(st, last_adj=t0 - 900), 5, 12)[0] == "hold"
+    # just outside the band for a moment: wait 10 min first
+    assert steady_decide(smp(20.3, 0.4), t0, 20.0, dict(st, out_since=None), 5, 12)[0] == "hold"
+    # turning back: one small step only
+    a, ni, _, _ = steady_decide(smp(19.6, -0.4), t0, 20.0, dict(st, last_dir=-1), 5, 12)
+    assert a == "adjust" and ni == 6, (a, ni)
     print("ALL CHECKS PASSED")
 
 

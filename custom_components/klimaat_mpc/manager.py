@@ -52,7 +52,7 @@ from .const import (
     STEP_S,
 )
 from .core.learner import learn_step, offset_step, score_predictions
-from .core.steady import SteadyMemory, build_ladder, ladder_index
+from .core.steady import SteadyMemory, build_ladder, ladder_index, room_trend, steady_decide
 from .core.optimizer import optimise
 from .core.price import normalise, parse_prices, price_at
 from .core.pv import PVForecaster
@@ -139,6 +139,7 @@ class Room:
         self.cmd_retries = 0
         self.steady: dict[str, Any] = {}  # "Constant draaien" state (active, key, sp, fan, ...)
         self.steady_ok_since: float | None = None
+        self.steady_retry: float = 0.0  # Constant draaien stopped itself: not before this time again
         self.steady_wait: str | None = None  # why Constant draaien has not started (shown in HA/panel)
         self.steady_mem = SteadyMemory()  # which steady setting held the room, in which weather
         self.synced = False  # airco compared with the restored lock after a (re)start
@@ -1103,7 +1104,12 @@ class KlimaatManager:
                 and not room.steady.get("active"):
             room.synced = True
             lsp, lmode = lk.get("sp"), lk.get("mode")
-            if lmode not in (None, "off") and (
+            if lk.get("floor"):
+                lmode = "off"  # night: airco deliberately off until the night level is reached
+            if lmode == "off" and r["mode"] not in ("off", None):
+                room.add_log("Airco wijkt na herstart af van het plan: opnieuw instellen", False, "info")
+                room.locked = lk = None
+            elif lmode not in (None, "off") and (
                     r["mode"] != _airco_mode(self._mode_for(room, lmode))
                     or (lsp is not None and (r["sp"] is None or abs(r["sp"] - lsp) > 0.05))):
                 room.add_log("Airco wijkt na herstart af van het plan: opnieuw instellen", False, "info")
@@ -1130,9 +1136,21 @@ class KlimaatManager:
             sp = room.round_sp(ev["sp"]) if ev.get("sp") is not None else None
             room.locked["sp"] = sp
             txt = self._describe(room, ev, sp)
+            # night/away with "MPC mag airco uitzetten": while the room is warmer than the planned
+            # night level the airco would only idle on its setpoint, so switch it off (it really
+            # saves energy, and free cooling is what the model learns the house from); it comes
+            # back on at the night level (see _floor_watch)
+            floor = (ev["kind"] == "setback" and ev["mode"] == "heat" and sp is not None
+                     and room.settings.get("setback_mode") == "optimal" and ev.get("teff") is not None
+                     and r["T"] is not None and r["T"] > float(ev["teff"]) + 0.3)
+            if floor:
+                room.locked["floor"] = True
+                txt = self._describe(room, dict(ev, mode="off"), None) + \
+                    f" (weer aan op heat {sp:.1f} °C zodra de kamer {float(ev['teff']):.1f} °C is)"
             if room.airco:
                 if active:
-                    changed = await self._airco_call(room, sp=sp, mode=ev["mode"])
+                    changed = await self._airco_call(room, sp=None if floor else sp,
+                                                     mode="off" if floor else ev["mode"])
                     if changed:
                         room.changes.append(now_ts)
                     room.add_log(txt, True, "plan")
@@ -1144,6 +1162,20 @@ class KlimaatManager:
             room.emerg_since = None
             room.replan = True
             lk = room.locked
+
+        # --- night off until the night level is reached, then heat on that level (one more beep)
+        if lk and lk.get("floor") and not paused and r["T"] is not None and room.airco:
+            if r["T"] <= float(lk["teff"]) + 0.1:
+                lk["floor"] = False
+                txt = (f"Kamer {r['T']:.1f} °C heeft de nachttemperatuur bereikt → airco heat "
+                       f"{lk['sp']:.1f} °C")
+                if active:
+                    if await self._airco_call(room, sp=lk["sp"], mode="heat"):
+                        room.changes.append(now_ts)
+                    room.add_log(txt, True, "plan")
+                else:
+                    room.add_log("Zou instellen: " + txt, False, "advice")
+                room.replan = True
 
         # --- "Constant draaien" (optional): owns the airco while it is active
         steady = False
@@ -1203,8 +1235,8 @@ class KlimaatManager:
 
     def _steady_ladder(self, room: Room, target: float) -> list[tuple[str, int]]:
         rs = room.settings
-        d_max = int(round(float(rs.get("steady_sp") or 23.0) - target))
-        return build_ladder(str(rs.get("steady_fan") or "low"), self._fan_modes(room), d_max)
+        d_max = float(rs.get("steady_sp") or 23.0) - target
+        return build_ladder(str(rs.get("steady_fan") or "low"), self._fan_modes(room), d_max, room.airco_step())
 
     def _steady_weather(self) -> tuple[float, float]:
         g = self.global_now or {}
@@ -1271,48 +1303,31 @@ class KlimaatManager:
             ladder = self._steady_ladder(room, target)
             fan_key = str(st.get("fan") or "low").lower()
             i = ladder_index(ladder, fan_key, float(st["sp"]) - target)
-            vals = self._recent_T(room, r)
-            dev = sum(vals) / len(vals) - target
-            if abs(dev) <= 0.4:
-                st["dev_since"] = None
-                # an hour on target with this setting: remember it for this weather
-                hs = [x for x in list(room.samples)[-12:] if x.get("T") is not None]
-                hour = [x["T"] for x in hs]
-                flat = len(hs) >= 10 and abs(_slope_kh([x["t"] for x in hs], hour)) < 0.15
-                if abs(dev) <= 0.3 and flat and max(abs(v - target) for v in hour) <= 0.5 \
-                        and now_ts - st.get("last_adj", 0) >= 3600 and now_ts - st.get("last_rec", 0) >= 3600:
-                    room.steady_mem.record(To, ghi, fan_key, float(st["sp"]) - target, now_ts)
-                    st["last_rec"] = now_ts
-                return True
-            if st.get("dev_since") is None:
-                st["dev_since"] = now_ts
-                return True
-            if abs(dev) > 1.0 and now_ts - st["dev_since"] >= 1200:
-                # big disturbance (frost, door open, many visitors): the normal control recovers
-                # much faster; Constant draaien restarts by itself once the room is stable again
-                room.steady_mem.penalize(To, ghi, fan_key, float(st["sp"]) - target)
-                await self._steady_stop(room, f"afwijking {dev:+.1f} K", active, True, True)
-                return False
-            if now_ts - st["dev_since"] < 1800 or now_ts - st.get("last_adj", 0) < 3600:
+            dsp = float(st["sp"]) - target
+            # an hour on target with this setting: remember it for this weather
+            hs = [x for x in list(room.samples)[-12:] if x.get("T") is not None]
+            hour = [x["T"] for x in hs]
+            if len(hs) >= 10 and abs(_slope_kh([x["t"] for x in hs], hour)) < 0.15 \
+                    and abs(sum(hour) / len(hour) - target) <= 0.25 and max(abs(v - target) for v in hour) <= 0.5 \
+                    and now_ts - st.get("last_adj", 0) >= 3600 and now_ts - st.get("last_rec", 0) >= 3600:
+                room.steady_mem.record(To, ghi, fan_key, dsp, now_ts)
+                st["last_rec"] = now_ts
+            action, new_i, dev, exp = steady_decide(list(room.samples), now_ts, target, st, i, len(ladder))
+            st["dev"], st["exp"] = round(dev, 2), round(exp, 2)
+            if action == "hold":
                 return True
             # this setting does not hold the room in this weather
-            room.steady_mem.penalize(To, ghi, fan_key, float(st["sp"]) - target)
-            pred = room.steady_mem.predict(To, ghi, ladder)
-            if dev > 0:
-                new_i = pred[0] if pred and pred[0] < i else i - 1
-            else:
-                new_i = pred[0] if pred and pred[0] > i else i + 1
-            if new_i < 0:
-                await self._steady_stop(room, "blijft te warm", active, True, True)
-                return False
-            if new_i >= len(ladder):
-                await self._steady_stop(room, "blijft te koud", active, True, True)
+            room.steady_mem.penalize(To, ghi, fan_key, dsp)
+            if action != "adjust":
+                why = {"stop_big": f"afwijking {dev:+.1f} K", "stop_warm": "blijft te warm",
+                       "stop_cold": "blijft te koud"}[action]
+                room.steady_retry = now_ts + 2700  # do not start again right away
+                await self._steady_stop(room, why, active, True, True)
                 return False
             sp, fan, _ = await self._steady_apply(room, ladder, new_i, target, now_ts)
-            how = f" ({pred[1]} bij {To:.0f} °C buiten)" if pred and new_i == pred[0] else ""
-            st.update({"sp": sp, "fan": fan, "last_adj": now_ts, "dev_since": None})
-            room.add_log(f"Constant draaien bijgestuurd: kamer {dev:+.1f} K → airco heat {sp:.1f} °C, "
-                         f"ventilator {fan}{how}", True, "plan")
+            st.update({"sp": sp, "fan": fan, "last_adj": now_ts, "out_since": None})
+            room.add_log(f"Constant draaien bijgestuurd: kamer {dev:+.2f} K, verwacht {exp:+.2f} K over 45 min "
+                         f"→ airco heat {sp:.1f} °C, ventilator {fan}", True, "plan")
             self.notify()
             return True
 
@@ -1333,19 +1348,21 @@ class KlimaatManager:
             else:
                 room.steady_wait = "wacht: geen kamertemperatuur/airco"
             return False
-        # judged over the last hour: the normal on/off cycling of the airco makes the room swing
-        # ±0.5 K within half an hour, which is exactly what Constant draaien is meant to remove
-        hs = [x for x in list(room.samples)[-12:] if x.get("T") is not None]
-        if len(hs) < 10:
-            room.steady_wait = f"wacht: nog {12 - len(hs)} metingen (5 min) nodig"
+        # start as soon as the room is on temperature (e.g. right after pre-heating reached it):
+        # the fine control below finds the exact setting that keeps it there
+        retry = getattr(room, "steady_retry", 0) or 0
+        if retry > now_ts:
+            hhmm = dt_util.as_local(dt_util.utc_from_timestamp(retry)).strftime("%H:%M")
+            room.steady_wait = f"wacht: net gestopt, opnieuw proberen na {hhmm}"
             return False
-        hT = [x["T"] for x in hs]
-        mean = sum(hT) / len(hT)
-        slope = _slope_kh([x["t"] for x in hs], hT)
-        swing = max(hT) - min(hT)
-        if abs(mean - target) > 0.6 or abs(slope) > 0.4 or swing > 1.5:
-            room.steady_wait = (f"wacht: kamer gemiddeld {mean:.1f} °C, trend {slope:+.1f} K/u; moet een uur "
-                                f"rond {target:.1f} °C (±0,6) zonder duidelijke trend zijn")
+        tr = room_trend(list(room.samples), now_ts)
+        if tr is None:
+            room.steady_wait = "wacht: nog te weinig metingen (5 min)"
+            return False
+        mean, slope, _ = tr
+        if not (-0.2 <= mean - target <= 0.4) or slope > 1.5 or slope < -1.0:
+            room.steady_wait = (f"wacht: kamer {mean:.1f} °C (trend {slope:+.1f} K/u); start zodra hij op "
+                                f"{target:.1f} °C is")
             return False
         if room.changes_24h() >= int(rs["max_changes"]) + 2:
             room.steady_wait = "wacht: maximum aantal airco-wijzigingen voor vandaag bereikt"
@@ -1360,6 +1377,8 @@ class KlimaatManager:
         pred = room.steady_mem.predict(To, ghi, ladder)
         base_top = max(i for i, (f, _) in enumerate(ladder) if f == ladder[0][0])
         i = pred[0] if pred else base_top  # default: the configured setpoint with the chosen fan
+        if slope > 0.5 and i > 0:
+            i -= 1  # still warming up (pre-heat momentum): start a little lower
         room.steady = {"active": True, "key": lk["key"], "sp": None, "fan": None}
         sp, fan, _ = await self._steady_apply(room, ladder, i, target, now_ts)
         room.steady.update({"sp": sp, "fan": fan, "since": now_ts, "last_adj": now_ts, "dev_since": None,

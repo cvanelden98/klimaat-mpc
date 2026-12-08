@@ -210,7 +210,10 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
             "handmatige_pauze_tot": r.manual_until or None,
             "cv_aan": r.cv_on,
             "constant_draaien": (f"heat {r.steady['sp']:.1f} °C, ventilator {r.steady.get('fan')}"
+                                 + (f"; kamer {r.steady['dev']:+.2f} K, verwacht {r.steady['exp']:+.2f} K"
+                                    if r.steady.get("dev") is not None else "")
                                  if r.steady.get("active") else None),
+            "nacht_uit_tot_nachttemp": bool(r.locked and r.locked.get("floor")),
             "constant_geleerd": len(r.steady_mem),
             "constant_status": r.steady_wait,
             "leervoortgang": round(100 * r.model.passive.confidence()),

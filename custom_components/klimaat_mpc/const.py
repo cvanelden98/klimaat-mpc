@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.9.8"
+VERSION = "0.9.9"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -100,6 +100,8 @@ DEFAULT_ROOM = {
     "cool_adapt_start": 26.0,
     "cool_adapt_slope": 0.5,
     "cool_adapt_max": 26.0,
+    # fan speed while the airco heats/cools at night or when away (auto = the airco decides)
+    "night_fan": "low",
     "steady_mode": False,
     "steady_fan": "low",
     "steady_sp": 23.0,
@@ -108,5 +110,6 @@ DEFAULT_ROOM = {
 ROOM_MODES = ["auto", "heat", "cool", "off"]
 SETBACK_MODES = ["auto", "optimal", "regime"]
 STEADY_FANS = ["silent", "low", "medium"]
+NIGHT_FANS = ["auto", "silent", "low"]
 FAN_ORDER = ["silent", "low", "medium", "high", "turbo"]
 CV_STRATEGIES = ["off", "assist", "assist_primary"]

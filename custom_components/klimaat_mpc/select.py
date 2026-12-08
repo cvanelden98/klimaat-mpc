@@ -16,6 +16,7 @@ CV_LABELS = {
     "assist_primary": "Bijspringen + primair onder drempel",
 }
 STEADY_FAN_LABELS = {"silent": "Stil", "low": "Laag", "medium": "Middel"}
+NIGHT_FAN_LABELS = {"auto": "Automatisch", "low": "Laag", "silent": "Stil"}
 SETBACK_LABELS = {
     "auto": "Airco blijft aan (verwarmen of koelen)",
     "optimal": "MPC mag airco uitzetten",
@@ -34,6 +35,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
                                    "mdi:weather-night"))
             ents.append(RoomSelect(mgr, room, "steady_fan", "Ventilator bij constant draaien", STEADY_FAN_LABELS,
                                    "mdi:fan-speed-1"))
+            ents.append(RoomSelect(mgr, room, "night_fan", "Ventilator 's nachts", NIGHT_FAN_LABELS,
+                                   "mdi:fan-chevron-down"))
     add(ents)
 
 

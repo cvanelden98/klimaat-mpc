@@ -49,6 +49,7 @@ from .const import (
     SAMPLE_S,
     SETBACK_MODES,
     STEADY_FANS,
+    NIGHT_FANS,
     SIGNAL_UPDATE,
     STEP_S,
 )
@@ -142,7 +143,9 @@ class Room:
         self.steady: dict[str, Any] = {}  # "Constant draaien" state (active, key, sp, fan, ...)
         self.steady_ok_since: float | None = None
         self.steady_retry: float = 0.0  # Constant draaien stopped itself: not before this time again
-        self.steady_wait: str | None = None  # why Constant draaien has not started (shown in HA/panel)
+        self.steady_wait: str | None = None
+        self.fan_policy_last: tuple | None = None
+        self.fan_policy_ts = 0.0  # why Constant draaien has not started (shown in HA/panel)
         self.steady_mem = SteadyMemory()  # which steady setting held the room, in which weather
         self.synced = False  # airco compared with the restored lock after a (re)start
         self.fan_until = 0.0  # fan speed changed via HomeKit: back to auto after the override time
@@ -538,7 +541,7 @@ class KlimaatManager:
         if key not in DEFAULT_ROOM:
             raise ValueError(f"onbekende instelling {key}")
         allowed = {"room_mode": ROOM_MODES, "setback_mode": SETBACK_MODES, "cv_strategy": CV_STRATEGIES,
-                   "steady_fan": STEADY_FANS}
+                   "steady_fan": STEADY_FANS, "night_fan": NIGHT_FANS}
         if key in allowed and value not in allowed[key]:
             raise ValueError(f"ongeldige waarde {value} voor {key}")
         if key in ("weekday_start", "weekday_end", "weekend_start", "weekend_end"):
@@ -626,6 +629,10 @@ class KlimaatManager:
             return
         modes = list(a.attributes.get("fan_modes") or [])
         auto = next((m for m in modes if str(m).lower() in ("auto", "automatic", "automatisch")), None)
+        lk = room.locked or {}
+        if lk.get("kind") in ("setback", "vacation") and not lk.get("fan_boost"):
+            # at night "back to normal" means the chosen night fan
+            auto = self._fan_name(room, str(room.settings.get("night_fan") or "low")) or auto
         if auto is None or a.attributes.get("fan_mode") == auto:
             return
         try:
@@ -1298,6 +1305,10 @@ class KlimaatManager:
         if room.airco:
             steady = await self._steady(room, r, now_ts, active, room.locked, paused)
 
+        # --- fan speed outside Constant draaien: quiet at night, auto during the day / pre-heat
+        if room.airco and not steady and active and not paused and lk:
+            await self._fan_policy(room, r, now_ts, lk)
+
         # --- emergency correction with wide hysteresis
         if not steady and lk and r["T"] is not None and not paused and room.airco and lk.get("teff") is not None:
             await self._emergency(room, r, now_ts, active)
@@ -1305,6 +1316,42 @@ class KlimaatManager:
         # --- CV (may switch freely, it does not beep)
         if room.cv:
             await self._control_cv(room, r, now_ts, active)
+
+    async def _fan_policy(self, room: Room, r: dict[str, Any], now_ts: float, lk: dict[str, Any]) -> None:
+        """Night/away: the chosen quiet fan (default low). Day and pre-heat: auto (full power when
+        needed). When the room drops >1 K below the planned night level for 20 min (frost, many
+        defrost cycles) the fan goes to auto for the rest of that night segment. A fan speed the
+        user chose in HomeKit (fan_until) is left alone. Retried at most every 15 min, because a
+        cloud airco that was (just) off ignores a fan command."""
+        if room.fan_until > now_ts or r.get("mode") not in ("heat", "cool"):
+            return
+        night = lk.get("kind") in ("setback", "vacation")
+        want = "auto"
+        if night:
+            want = str(room.settings.get("night_fan") or "low")
+            teff = lk.get("teff")
+            if r.get("T") is not None and teff is not None and lk.get("mode") == "heat" \
+                    and r["T"] < float(teff) - 1.0:
+                lk.setdefault("cold_since", now_ts)
+                if now_ts - lk["cold_since"] >= 1200 and not lk.get("fan_boost"):
+                    lk["fan_boost"] = True
+                    room.add_log(f"Kamer {r['T']:.1f} °C blijft ruim onder het nachtniveau "
+                                 f"({float(teff):.1f} °C, vorst/ontdooien?) → ventilator op automatisch", True, "plan")
+            else:
+                lk.pop("cold_since", None)
+            if lk.get("fan_boost"):
+                want = "auto"
+        fan = self._fan_name(room, want)
+        cur = (r.get("attrs") or {}).get("fan_mode")
+        if fan is None or cur is None or cur == fan:
+            return
+        key = (lk.get("key"), fan)
+        if room.fan_policy_last == key and now_ts - room.fan_policy_ts < 900:
+            return
+        room.fan_policy_last, room.fan_policy_ts = key, now_ts
+        if await self._set_fan(room, fan):
+            room.changes.append(now_ts)
+            room.add_log(f"Ventilator {fan}" + (" (nacht, stiller)" if night and want != "auto" else ""), True, "plan")
 
     # ================================================================ "Constant draaien"
     def _fan_modes(self, room: Room) -> list[str]:
@@ -1405,7 +1452,8 @@ class KlimaatManager:
                 await self._steady_stop(room, "uitgezet", active, True, True)
                 return False
             if lk is None or lk.get("key") != st.get("key") or lk.get("kind") != "occupied":
-                await self._steady_stop(room, "einde dagdeel", active, True, False)
+                # the fan follows the night/day fan choice of _fan_policy (one command, not two)
+                await self._steady_stop(room, "einde dagdeel", active, False, False)
                 return False
             if r["mode"] not in ("heat", None):
                 await self._steady_stop(room, f"airco staat op {r['mode']}", active, True, True)

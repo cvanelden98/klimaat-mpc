@@ -1406,11 +1406,18 @@ class KlimaatManager:
             if wt is None or T > wt + 0.3 or now_ts - float(lk["warm_done"]) > 1200:
                 await self._warm_restore(room, lk, now_ts, active, f"Opwarmen klaar: kamer {T:.1f} °C")
             return
-        if wt is None or r.get("mode") != "heat" or T > wt - WARM_START:
+        # well below the day temperature (10 min), or stuck a little below it: the planned setting
+        # does not get the room there (20 min without rising)
+        far = wt is not None and T <= wt - WARM_START
+        stuck = False
+        if wt is not None and not far and T <= wt - 0.3:
+            old = [s["T"] for s in room.samples if s.get("T") is not None and now_ts - 1500 <= s["t"] <= now_ts - 1100]
+            stuck = bool(old) and T - old[0] < 0.1
+        if wt is None or r.get("mode") != "heat" or not (far or stuck):
             lk.pop("wcold_since", None)
             return
         lk.setdefault("wcold_since", now_ts)
-        if now_ts - float(lk["wcold_since"]) < 600:
+        if now_ts - float(lk["wcold_since"]) < (600 if far else 1200):
             return
         if room.changes_24h() >= int(room.settings["max_changes"]) + 2:
             return
@@ -1419,7 +1426,8 @@ class KlimaatManager:
         lk.pop("wcold_since", None)
         if await self._airco_call(room, sp=wsp, mode="heat"):
             room.changes.append(now_ts)
-        room.add_log(f"Kamer {T:.1f} °C ligt ruim onder {wt:.1f} °C → opwarmen: airco heat {wsp:.1f} °C "
+        room.add_log(f"Kamer {T:.1f} °C {'ligt ruim onder' if far else 'blijft hangen onder'} {wt:.1f} °C "
+                     f"→ opwarmen: airco heat {wsp:.1f} °C "
                      f"tot de kamer {wt - WARM_END:.1f} °C is", True, "plan")
         room.replan = True
 

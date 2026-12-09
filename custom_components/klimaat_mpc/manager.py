@@ -1330,8 +1330,9 @@ class KlimaatManager:
 
     async def _fan_policy(self, room: Room, r: dict[str, Any], now_ts: float, lk: dict[str, Any]) -> None:
         """Night/away: the chosen quiet fan (default low). Day and pre-heat: auto (full power when
-        needed). When the room drops 0.3 K below the night temperature (the real minimum) for 20 min
-        the fan goes to auto for the rest of that night segment. A fan speed the
+        needed). When the room drops 0.3 K below the night temperature (the real minimum), first the
+        setting goes up with the quiet fan; still too cold 45 min later -> fan on auto
+        for the rest of that night segment. A fan speed the
         user chose in HomeKit (fan_until) is left alone. Retried at most every 15 min, because a
         cloud airco that was (just) off ignores a fan command."""
         if room.fan_until > now_ts or r.get("mode") not in ("heat", "cool"):
@@ -1345,7 +1346,13 @@ class KlimaatManager:
                 else float(room.settings["night_temp"])
             if r.get("T") is not None and lk.get("mode") == "heat" and r["T"] < lim - 0.3:
                 lk.setdefault("cold_since", now_ts)
-                if now_ts - lk["cold_since"] >= 1200 and not lk.get("fan_boost"):
+                # first a higher setting with the quiet fan (correction in _emergency); only when the
+                # room is still too cold 45 min after that (or no correction came within 90 min)
+                # the fan goes harder
+                fix = lk.get("cold_fix_ts")
+                tried = (fix is not None and fix >= lk["cold_since"] and now_ts - fix >= 2700) or \
+                        now_ts - lk["cold_since"] >= 5400
+                if tried and not lk.get("fan_boost"):
                     lk["fan_boost"] = True
                     room.add_log(f"Kamer {r['T']:.1f} °C zakt onder de nachttemperatuur ({lim:.1f} °C) "
                                  "→ ventilator op automatisch (meer vermogen)", True, "plan")
@@ -1626,6 +1633,8 @@ class KlimaatManager:
             sp = room.round_sp(lk["sp"] + (room.airco_step() if cold else -room.airco_step()))
         lk["teff"] = new_teff
         lk["sp"] = sp
+        if cold and kind in ("setback", "vacation"):
+            lk["cold_fix_ts"] = now_ts  # the quiet fan gets this correction first (see _fan_policy)
         room.last_emergency = now_ts
         room.emerg_since = None
         txt = (f"Correctie: kamer {T:.1f} °C is {'te koud' if cold else 'te warm'} "

@@ -110,7 +110,6 @@ class AircoPowerEstimator:
             if other:
                 cands.append(_median(other))
                 night_ref = True
-        day_guess = False
         if not cands:
             # daytime hour never seen with the airco off (it runs all day): use the typical rest
             # level of the hours that are known. Shown as a rough estimate ("grof"), never learned
@@ -118,7 +117,6 @@ class AircoPowerEstimator:
             known = [b for h, b in enumerate(self.base_h) if b is not None and self.base_n[h] >= 3]
             if known:
                 cands.append(_median(known))
-                day_guess = True
         if not cands:
             self.est, self.quality, self.ref = None, None, None
             return None, None

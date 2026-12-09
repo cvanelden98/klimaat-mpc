@@ -1331,7 +1331,8 @@ class KlimaatManager:
     async def _fan_policy(self, room: Room, r: dict[str, Any], now_ts: float, lk: dict[str, Any]) -> None:
         """Night/away: the chosen quiet fan (default low). Day and pre-heat: auto (full power when
         needed). When the room drops 0.3 K below the night temperature (the real minimum), first the
-        setting goes up with the quiet fan; still too cold 45 min later -> fan on auto
+        setting goes up with the quiet fan; still too cold 45 min later, no correction possible
+        right now, or the room far too cold -> fan on auto
         for the rest of that night segment. A fan speed the
         user chose in HomeKit (fan_until) is left alone. Retried at most every 15 min, because a
         cloud airco that was (just) off ignores a fan command."""
@@ -1346,12 +1347,20 @@ class KlimaatManager:
                 else float(room.settings["night_temp"])
             if r.get("T") is not None and lk.get("mode") == "heat" and r["T"] < lim - 0.3:
                 lk.setdefault("cold_since", now_ts)
-                # first a higher setting with the quiet fan (correction in _emergency); only when the
-                # room is still too cold 45 min after that (or no correction came within 90 min)
-                # the fan goes harder
+                # first a higher setting with the quiet fan (correction in _emergency); the fan goes
+                # harder when the room is still too cold 45 min after that correction, when no
+                # correction is possible now (just had one / too many changes today) or when the
+                # room is far too cold
                 fix = lk.get("cold_fix_ts")
-                tried = (fix is not None and fix >= lk["cold_since"] and now_ts - fix >= 2700) or \
-                        now_ts - lk["cold_since"] >= 5400
+                cold_for = now_ts - lk["cold_since"]
+                rs = room.settings
+                blocked = (now_ts - room.last_emergency < 60 * float(rs["emergency_interval"])
+                           or room.changes_24h() >= int(rs["max_changes"]) + 2)
+                if fix is not None and fix >= lk["cold_since"]:
+                    tried = now_ts - fix >= 2700
+                else:
+                    tried = cold_for >= 1200 and blocked
+                tried = tried or r["T"] < lim - 1.0 or cold_for >= 5400
                 if tried and not lk.get("fan_boost"):
                     lk["fan_boost"] = True
                     room.add_log(f"Kamer {r['T']:.1f} °C zakt onder de nachttemperatuur ({lim:.1f} °C) "
@@ -1625,6 +1634,8 @@ class KlimaatManager:
         new_teff = float(lk["teff"]) + corr
         To = r.get("To") or (self.global_now.get("To") or 10.0)
         regime = "heat" if cold else "cool"
+        if cold and kind in ("setback", "vacation"):
+            self._learn_shortfall(room, To)  # learn first, so this correction already uses it
         quiet = (kind in ("setback", "vacation") and not lk.get("fan_boost")
                  and _is_quiet(rs.get("night_fan") or "low"))
         sp = room.round_sp(room.model.offset.setpoint_for(new_teff + (lk.get("boost") or 0), To, regime, quiet)
@@ -1646,6 +1657,32 @@ class KlimaatManager:
         else:
             room.add_log("Zou corrigeren: " + txt, False, "emergency")
         room.replan = True
+
+    def _learn_shortfall(self, room: Room, To: float) -> None:
+        """Night correction: the airco has run at one setting for 90+ min and the room still ended
+        below the night temperature. That is a learning moment even though the room was not yet
+        stable (it is still sinking): the achieved temperature is at most the current one. So the
+        next night with a similar outdoor temperature starts with a higher setting right away."""
+        win = list(room.samples)[-18:]
+        if len(win) < 18 or not room.airco:
+            return
+        sp, mode, q = win[-1].get("sp"), win[-1].get("mode"), win[-1].get("fq")
+        if sp is None or mode != "heat":
+            return
+        if any(s.get("sp") != sp or s.get("mode") != mode or s.get("fq") != q or s.get("cv")
+               or s.get("win") or s.get("st") or s.get("T") is None for s in win):
+            return
+        if win[-1]["t"] - win[0]["t"] > 18 * 300 + 600:
+            return  # gap (restart): not one continuous run
+        Tm = sum(s["T"] for s in win[-6:]) / 6
+        pred = room.model.offset.achieved(sp, To, "heat", bool(q))
+        if Tm >= pred - 0.2:
+            return  # the model already expected this
+        err = room.model.offset.add_sample(sp, To, Tm, "heat", bool(q))
+        room.add_log(f"Geleerd: airco heat {sp:.1f} °C haalt 's nachts maar ±{Tm:.1f} °C "
+                     f"(verwacht {pred:.1f} °C) → volgende keer hoger", False, "info")
+        room.last_learn = dict(room.last_learn or {}, offset={"sp": sp, "achieved": Tm, "To": To,
+                                                               "regime": "heat", "err": err, "quiet": bool(q)})
 
     async def _regime_switch(self, room: Room, r: dict[str, Any], now_ts: float, active: bool) -> bool:
         """Auto room ("houd tussen low en high"): the airco is on heat OR cool, never on its own auto.

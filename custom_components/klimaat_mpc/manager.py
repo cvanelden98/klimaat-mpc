@@ -1420,7 +1420,8 @@ class KlimaatManager:
         lk.setdefault("wcold_since", now_ts)
         if now_ts - float(lk["wcold_since"]) < (600 if far else 1200):
             return
-        if room.changes_24h() >= int(room.settings["max_changes"]) + 2:
+        # warm-up / Constant draaien replace a day of cycling: a looser limit than corrections
+        if room.changes_24h() >= int(room.settings["max_changes"]) + 6:
             return
         wsp = self._warm_sp(room, lk)
         lk.update({"warm": True, "warm_sp": wsp})
@@ -1669,7 +1670,7 @@ class KlimaatManager:
                                 f"tussen {target - WARM_START:.1f} en {target + 0.4:.1f} °C is en niet snel "
                                 "verandert")
             return False
-        if room.changes_24h() >= int(rs["max_changes"]) + 2:
+        if room.changes_24h() >= int(rs["max_changes"]) + 6:  # see _warmup: looser limit
             room.steady_wait = "wacht: maximum aantal airco-wijzigingen voor vandaag bereikt"
             return False
         room.steady_wait = None

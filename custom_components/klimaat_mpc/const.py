@@ -1,4 +1,4 @@
-﻿"""Constants for Klimaat MPC."""
+"""Constants for Klimaat MPC."""
 from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
@@ -55,7 +55,7 @@ DEFAULT_GLOBAL = {
     "override_minutes": 60,
     "fixed_price": 0.25,
     "feed_in_price": 0.05,
-    # net value of feeding back from a date on (e.g. end of net metering 1-1-2027): vergoeding âˆ’ terugleverkosten
+    # net value of feeding back from a date on (e.g. end of net metering 1-1-2027): vergoeding − terugleverkosten
     "feed_in_price_next": 0.05,
     "feed_in_next_date": "2027-01-01",
     "gas_price": 1.40,
@@ -95,7 +95,7 @@ DEFAULT_ROOM = {
     "action_reliable": True,
     # "Constant draaien": during the day, once the room is stable, run the airco continuously on a
     # high setpoint with a fixed low fan instead of letting it cycle (off = normal behaviour)
-    # hot day: the cooling limit rises 0.5 K per K that it is warmer than 26 Â°C outside, max 26 Â°C
+    # hot day: the cooling limit rises 0.5 K per K that it is warmer than 26 °C outside, max 26 °C
     "cool_adaptive": True,
     "cool_adapt_start": 26.0,
     "cool_adapt_slope": 0.5,

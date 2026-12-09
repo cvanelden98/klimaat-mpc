@@ -19,6 +19,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
         GlobalSwitch(mgr, "active_control", "Actief regelen", "mdi:robot"),
         GlobalSwitch(mgr, "vacation", "Vakantiemodus", "mdi:airplane"),
         GlobalSwitch(mgr, "solar_boost", "Zonne-buffer", "mdi:solar-power-variant"),
+        GlobalSwitch(mgr, "expect_return", "Thuiskomst verwachten", "mdi:home-clock"),
     ]
     for room in controlled_rooms(mgr):
         ents.append(RoomSwitch(mgr, room, "control", "Meeregelen", "mdi:thermostat-auto"))

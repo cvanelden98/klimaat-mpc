@@ -22,6 +22,13 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
   primair onder een in te stellen buitentemperatuur. De CV mag vrij schakelen.
 - **Zonne-buffer**: bij verwacht zonne-overschot mag de MPC (max. één keer per dag) de kamer iets
   extra opwarmen/koelen om eigen stroom op te slaan in de woning.
+- **Zonne-buffer bij afwezigheid**: de MPC leert uit de aanwezigheidssensor hoe laat jullie
+  meestal thuiskomen (zelfde weekdag, bij de eerste start uit de HA-geschiedenis van 6 weken).
+  Zijn jullie overdag weg en is er zonne-overschot, dan brengt hij het huis met eigen stroom alvast
+  naar de dagtemperatuur (of koelt voor), zodat de airco bij thuiskomst weinig of niets hoeft. Hij
+  rekent af tegen de waarde van terugleveren: na de saldering (2,5 ct) loont dat bijna altijd,
+  met saldering nauwelijks. Zonder zon wordt er voor een *verwachte* thuiskomst niet met netstroom
+  voorverwarmd. Schakelaar *Thuiskomst verwachten*.
 - **Koelgrens volgt de buitentemperatuur:** op hete dagen gaat de bovengrens omhoog (standaard
   +0,5 °C per graad dat het buiten warmer wordt dan 26 °C, tot max. 26 °C), dus bij 30 °C buiten
   koelt hij tot 25 i.p.v. 23. Per kamer aan/uit en instelbaar; een override blijft zoals ingesteld.
@@ -120,7 +127,7 @@ CV-strategie, gedrag nacht/afwezig, *Meeregelen*, sensoren voor doel, MPC-airco-
 voorspelling 1 u/3 u, volgende actie (+ tijd), reden, voorspelfout, geleerde offset, afkoeling,
 gepland verbruik.
 
-Algemeen: *Actief regelen*, *Vakantiemodus*, *Zonne-buffer*, vakantie-temperaturen, override-duur,
+Algemeen: *Actief regelen*, *Vakantiemodus*, *Zonne-buffer*, *Thuiskomst verwachten*, vakantie-temperaturen, override-duur,
 status, PV-verwachting komend uur / 24 uur, geschatte instraling.
 
 ## Testen zonder Home Assistant

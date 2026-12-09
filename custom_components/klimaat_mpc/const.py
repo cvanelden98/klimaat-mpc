@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.9.20"
+VERSION = "0.9.21"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -65,6 +65,8 @@ DEFAULT_GLOBAL = {
     "base_load_kw": 0.4,
     "solar_boost": True,
     "max_boost": 1.0,
+    # while away: learn when someone usually comes home and buffer solar heat/cold before that
+    "expect_return": True,
 }
 
 DEFAULT_ROOM = {

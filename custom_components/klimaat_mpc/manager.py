@@ -57,6 +57,7 @@ from .core.learner import learn_step, offset_step, score_predictions
 from .core.aircopower import AircoPowerEstimator
 from .core.steady import SteadyMemory, build_ladder, ladder_index, room_trend, steady_decide
 from .core.optimizer import optimise
+from .core.presence import ArrivalLearner
 from .core.price import normalise, parse_prices, price_at
 from .core.pv import PVForecaster
 from .core.schedule import build_segments, parse_time, adapt_cooling
@@ -385,6 +386,7 @@ class KlimaatManager:
         self.prices: list[tuple[datetime, datetime, float]] = []
         self.home = True
         self.away_since = time.time()
+        self.arrivals = ArrivalLearner()
         self.last_sample_bucket = 0
         self.last_save_state = time.time()
         self.last_save_hist = time.time()
@@ -403,6 +405,9 @@ class KlimaatManager:
         self.airco_pw = AircoPowerEstimator(state.get("airco_pw"))
         self.home = state.get("home", True)
         self.away_since = state.get("away_since", time.time())
+        self.arrivals = ArrivalLearner(state.get("arrivals"))
+        if not self.arrivals.arrivals:
+            self.hass.async_create_task(self._bootstrap_arrivals())
 
         self.discover_rooms()
         rooms_conf = self.conf.get(CONF_ROOMS) or {}
@@ -491,6 +496,7 @@ class KlimaatManager:
             "airco_pw": self.airco_pw.to_dict(),
             "home": self.home,
             "away_since": self.away_since,
+            "arrivals": self.arrivals.to_list(),
             "models": {aid: r.model.to_dict() for aid, r in self.rooms.items()},
             "rooms": {aid: r.state_dict() for aid, r in self.rooms.items()},
         })
@@ -883,11 +889,51 @@ class KlimaatManager:
         g["home"] = home
         return g
 
+    async def _bootstrap_arrivals(self) -> None:
+        """First start: learn earlier home-comings from the recorder history of the presence entity."""
+        pres = self.conf.get(CONF_PRESENCE)
+        if not pres:
+            return
+        try:
+            from homeassistant.components.recorder import get_instance, history
+
+            start = dt_util.utcnow() - timedelta(days=42)
+            states = await get_instance(self.hass).async_add_executor_job(
+                history.state_changes_during_period, self.hass, start, None, pres)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("No presence history: %s", err)
+            return
+        away_ts = None
+        for stt in states.get(pres, []):
+            if stt.state in BAD:
+                continue
+            if pres.startswith("zone."):
+                home = (_f(stt.state) or 0) > 0
+            else:
+                home = stt.state in ("home", "on", "true", "Thuis", "thuis")
+            ts = stt.last_changed.timestamp()
+            if not home and away_ts is None:
+                away_ts = ts
+            elif home and away_ts is not None:
+                self.arrivals.add(ts, ts - away_ts)
+                away_ts = None
+        if self.arrivals.arrivals:
+            _LOGGER.info("Klimaat MPC: %d thuiskomsten uit de geschiedenis geleerd", len(self.arrivals.arrivals))
+
+    def expected_return(self) -> float | None:
+        """Learned expected home-coming while everyone is away (None when home / unknown / off)."""
+        if self.home or not self.settings.get("expect_return", True):
+            return None
+        exp = self.arrivals.expect(dt_util.now(), self.away_since)
+        return exp.timestamp() if exp else None
+
     def _presence_update(self, g: dict[str, Any]) -> None:
         if g["home"] != self.home:
             self.home = g["home"]
             if not self.home:
                 self.away_since = time.time()
+            else:
+                self.arrivals.add(time.time(), time.time() - self.away_since)
             for r in self.rooms.values():
                 if r.controllable:
                     r.replan = True
@@ -1092,7 +1138,8 @@ class KlimaatManager:
         if gs.get("vacation") and vac_since is None:
             vac_since = time.time()
         segs = build_segments(now, HORIZON, STEP_S, rs, gs, self.home, self.away_since, vac_since, room.override,
-                              self.vacation_until_ts() if vac_since is not None else None)
+                              self.vacation_until_ts() if vac_since is not None else None,
+                              self.expected_return())
         adapt_cooling(segs, inputs["tout"], rs)
         n_air = max(1, sum(1 for x in self.rooms.values() if x.airco))
         surplus = [max(0.0, p - b) / n_air for p, b in zip(inputs["pv"], inputs["base"])]
@@ -1770,6 +1817,8 @@ class KlimaatManager:
             return
         if room.changes_24h() >= int(rs["max_changes"]) + 2:
             return
+        if lk.get("teff") is None:
+            return  # solar buffer on a segment that is otherwise off: nothing to correct against
         corr = max(-2.0, min(2.0, (target - T) if cold else (hi - 0.5 - T)))
         new_teff = float(lk["teff"]) + corr
         To = r.get("To") or (self.global_now.get("To") or 10.0)

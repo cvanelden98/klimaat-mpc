@@ -76,6 +76,7 @@ def build_segments(
     vacation_since: float | None,
     override: dict[str, Any] | None,
     vacation_until: float | None = None,
+    away_return: float | None = None,
 ) -> list[dict[str, Any]]:
     """Return reference segments (index based, relative to now).
 
@@ -103,7 +104,7 @@ def build_segments(
 
     def sb(key: str, s: int, e: int, **extra) -> dict[str, Any]:
         d = {"key": key, "kind": "setback", "start": s, "end": e, "target": night,
-             "low": night, "high": cool_max, "day": day}
+             "low": night, "high": cool_max, "day": day, "day_high": day_cool}
         d.update(extra)
         return d
 
@@ -130,9 +131,17 @@ def build_segments(
         if sched_from >= n:
             return segs
 
+    expected = False
     if not home:
-        segs.append(sb(f"away:{int(away_since)}", sched_from, n, label="afwezig"))
-        return segs
+        ret = min(n, max(sched_from, idx(away_return))) if away_return else n
+        if ret > sched_from:
+            segs.append(sb(f"away:{int(away_since)}", sched_from, ret, label="afwezig"))
+        if ret >= n:
+            return segs
+        # expected home-coming (learned): plan the normal schedule from then on, but only as an
+        # expectation (no early start on grid power, lower comfort weight) -> solar buffer
+        sched_from = ret
+        expected = True
 
     # schedule: alternate setback / occupied
     ivs = occupied_intervals(now, horizon_s / 3600.0, rs)
@@ -159,9 +168,16 @@ def build_segments(
         if e <= s and i + 1 < len(pieces):
             continue
         key = f"{'occ' if kind == 'occupied' else 'sb'}:{int(ts)}"
+        # the segment the expected home-coming falls in: no early start on grid power and a lower
+        # comfort weight (it is only an expectation); later segments are planned as usual
+        extra = {}
+        if expected and i == 0:
+            extra = {"expected": True, "label": "verwachte thuiskomst"}
+            if kind == "occupied":
+                extra["no_shift"] = True
         if kind == "occupied":
-            segs.append(occ(key, s, e, day))
+            segs.append(occ(key, s, e, day, **extra))
         else:
-            segs.append(sb(key, s, e))
+            segs.append(sb(key, s, e, **extra))
     # segments starting beyond the horizon (but within pre-heat reach) are dropped by the planner
     return [s for s in segs if s["start"] < n]

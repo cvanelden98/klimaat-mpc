@@ -22,6 +22,7 @@ from .cop import cop_lookup
 from .thermal import cop_cool, cop_heat, simulate
 
 GAS_KWH_PER_M3 = 8.8
+EXPECTED_W = 0.35  # comfort weight of the segment of an expected (learned) home-coming
 
 
 def _regime(prob: dict[str, Any], seg: dict[str, Any]) -> str:
@@ -137,7 +138,8 @@ def _comfort_arrays(prob: dict[str, Any]) -> tuple[list[float], list[float], lis
             if seg["kind"] == "occupied":
                 lo[k] = seg["target"] - tol
                 hi[k] = (seg["high"] if prob["room_mode"] == "auto" else seg["target"] + tol) + 0.5
-                w[k] = cw
+                # expected home-coming (learned, not certain): counts less
+                w[k] = cw * (EXPECTED_W if seg.get("expected") else 1.0)
             elif seg["kind"] == "setback":
                 lo[k] = seg["low"]  # night/away temperature is a hard minimum
                 hi[k] = seg["high"] + 0.5
@@ -177,6 +179,15 @@ class _Planner:
             self.setup[0]["opts"] = [(locked["teff"], locked["mode"])]
             self.locked_first = True
         self.lo, self.hi, self.w = _comfort_arrays(prob)
+        # the segment levels are chosen without the expected (learned) home-coming: it must never
+        # lead to heating/cooling on grid power while away; only the solar buffer may use it
+        self.w_full = self.w
+        exp = [False] * self.n
+        for seg in prob["segments"]:
+            if seg.get("expected"):
+                for k in range(max(0, seg["start"]), min(self.n, seg["end"])):
+                    exp[k] = True
+        self.w_plan = [0.0 if exp[k] else self.w[k] for k in range(self.n)] if any(exp) else self.w
         self.evals = 0
 
     # ----------------------------------------------------------- assembly
@@ -204,14 +215,35 @@ class _Planner:
             opt = self.setup[i]["opts"][choice[i][1]]
             for k in range(st, en):
                 teff[k] = opt[0]
-                modes[k] = opt[1]
+                # (None, heat) only comes from a lock taken during a solar buffer on an "off"
+                # segment: outside the buffer that is simply off
+                modes[k] = opt[1] if opt[0] is not None else "off"
                 cvm[k] = self.setup[i]["cvm"]
                 cvt[k] = self.setup[i]["cvt"]
                 segidx[k] = i
         if boost:
+            rm = self.p["room_mode"]
             for k in range(max(0, boost["start"]), min(n, boost["end"])):
-                if teff[k] is not None and self.segs[segidx[k]]["kind"] != "vacation":
-                    reg = self.setup[segidx[k]]["regime"]
+                seg = self.segs[segidx[k]]
+                su = self.setup[segidx[k]]
+                if seg["kind"] == "vacation":
+                    continue
+                reg = su["regime"]
+                if seg["kind"] == "setback":
+                    if su["cv_primary"] or (rm in ("heat", "cool") and rm != reg):
+                        continue  # e.g. a cool-only bedroom in winter: never switch on for a buffer
+                    # away / night: store solar heat (cold) towards the day level, so the airco has
+                    # little to do once someone is (expected) home. Airco off -> on for the buffer.
+                    if reg == "heat":
+                        lvl = seg["day"] - 1.0 + boost["delta"]
+                        teff[k] = lvl if teff[k] is None else max(teff[k], lvl)
+                    else:
+                        lvl = seg.get("day_high", seg["day"] + 2.0) + 1.0 - boost["delta"]
+                        teff[k] = lvl if teff[k] is None else min(teff[k], lvl)
+                    modes[k] = reg
+                elif teff[k] is not None:
+                    if rm in ("heat", "cool"):
+                        reg = rm
                     teff[k] = teff[k] + (boost["delta"] if reg == "heat" else -boost["delta"])
         return teff, modes, cvm, cvt, segidx, starts
 
@@ -327,6 +359,7 @@ class _Planner:
 
     def optimise(self) -> tuple[list[tuple[int, int]], dict[str, Any] | None, float]:
         choice = [(0, 0) for _ in self.segs]
+        self.w = self.w_plan
         best = self.evaluate(choice, None)
         for _ in range(2):
             improved = False
@@ -354,6 +387,9 @@ class _Planner:
                                 improved = True
             if not improved:
                 break
+        if self.w is not self.w_full:
+            self.w = self.w_full
+            best = self.evaluate(choice, None)
         boost = None
         fixed_boost = self.p.get("fixed_boost")
         if fixed_boost:
@@ -378,7 +414,7 @@ class _Planner:
             k += 1
         best_boost = None
         mb = self.p.get("max_boost", 1.0)
-        deltas = sorted({0.5, mb}) if mb > 0.5 else [mb]
+        deltas = sorted({d for d in (0.5, 1.0, mb) if d <= mb} | {mb})
         for (ws, we) in windows[:2]:
             for st in range(ws, we - 3, 2):
                 for dur in (4, 8, 12, 16, 24):

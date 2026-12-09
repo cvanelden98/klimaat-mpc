@@ -30,6 +30,8 @@ def _state(mgr) -> dict[str, Any]:
         "status": mgr.status,
         "settings": mgr.settings,
         "home": mgr.home,
+        "expected_return": mgr.expected_return(),
+        "arrivals_learned": len(mgr.arrivals.arrivals),
         "outdoor": g.get("To"),
         "cloud": g.get("cloud"),
         "ghi": round(g.get("ghi") or 0, 0),

@@ -324,7 +324,7 @@ class KlimaatMpcPanel extends HTMLElement {
       ${tile("🌡", "Buiten", fmt(d.outdoor, 1, " °C"), d.has.forecast ? `verwachting: ${d.has.forecast} uur` : "geen weerverwachting", "Buitentemperatuur; de verwachting wordt gebruikt om vooruit te plannen", "out")}
       ${pv}
       ${tile("€", "Stroomprijs", fmt(d.price_now, 3, ""), d.price_live ? (d.has.price_forecast ? "per kWh · verwachting ✓" : "per kWh · geen verwachting") : "per kWh · vaste prijs", "Met een prijsverwachting verschuift MPC verwarmen/koelen naar goedkope uren", "price")}
-      ${tile(d.home ? "🏠" : "🚶", "Aanwezigheid", d.home ? "Thuis" : "Afwezig", d.home ? "schema wordt gevolgd" : "nacht-/afwezigtemperatuur", "Bepaald door de aanwezigheidssensor (optioneel) — tik voor de schema's en temperaturen", null, "settings")}
+      ${tile(d.home ? "🏠" : "🚶", "Aanwezigheid", d.home ? "Thuis" : "Afwezig", d.home ? "schema wordt gevolgd" : (d.expected_return ? `verwacht thuis ${new Date(d.expected_return * 1000).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit" })}` : "nacht-/afwezigtemperatuur"), "Bepaald door de aanwezigheidssensor (optioneel) — tik voor de schema's en temperaturen", null, "settings")}
     </div>${this._forecastCard(d)}`;
   }
 
@@ -680,9 +680,10 @@ class KlimaatMpcPanel extends HTMLElement {
       ${row("Minimaal", num("global", "vacation_temp", s.vacation_temp, { unit: C }), "Verwarmt pas onder deze temperatuur")}
       ${row("Koelen tijdens vakantie", chk("global", "vacation_cool", s.vacation_cool), "Uit = in de zomer wordt er helemaal niet gekoeld")}
       ${s.vacation_cool ? row("Maximaal", num("global", "vacation_cool_max", s.vacation_cool_max, { unit: C }), "Koelt pas boven deze temperatuur") : ""}`);
-    html += sect("☀️", "Zon als buffer", "Bij zonne-overschot mag MPC een kamer iets extra verwarmen/koelen, zodat je later minder stroom koopt.", `
+    html += sect("☀️", "Zon als buffer", "Bij zonne-overschot mag MPC een kamer iets extra verwarmen/koelen, zodat je later minder stroom koopt. Ook als jullie overdag weg zijn: dan wordt het huis met eigen zonnestroom alvast richting de dagtemperatuur gebracht (of voorgekoeld), zodat de airco bij thuiskomst weinig hoeft. Dat gebeurt alleen als het goedkoper is dan terugleveren.", `
       ${row("Zonne-buffer gebruiken", chk("global", "solar_boost", s.solar_boost))}
-      ${row("Maximale buffer", num("global", "max_boost", s.max_boost, { step: 0.5, min: 0.5, max: 2, unit: C }), "Hoeveel boven/onder het doel")}`);
+      ${row("Maximale buffer", num("global", "max_boost", s.max_boost, { step: 0.5, min: 0.5, max: 2, unit: C }), "Hoeveel boven/onder het doel. Bij afwezigheid: 1° = tot de dagtemperatuur, meer = iets erboven (koelen: eronder)")}
+      ${row("Thuiskomst verwachten", chk("global", "expect_return", s.expect_return), `Leert uit de aanwezigheidssensor hoe laat jullie meestal thuiskomen (zelfde weekdag)${d.arrivals_learned ? ` — ${d.arrivals_learned} thuiskomsten geleerd` : " — nog niets geleerd"}. Er wordt niet met netstroom voorverwarmd voor een verwachte thuiskomst; alleen de zonnebuffer gebruikt hem.`)}`);
     html += sect("€", "Energieprijzen", "Gebruikt om verwarmen met airco en CV te vergelijken en goedkope uren te kiezen.", `
       ${row("Vaste stroomprijs", num("global", "fixed_price", s.fixed_price, { step: 0.01, unit: "€/kWh" }), "Alleen als er geen prijssensor is")}
       ${row("Waarde teruglevering nu", num("global", "feed_in_price", s.feed_in_price, { step: 0.001, unit: "€/kWh" }), "Met saldering = gewoon de stroomprijs")}

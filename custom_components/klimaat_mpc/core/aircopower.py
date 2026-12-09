@@ -14,7 +14,8 @@ Quality of the estimate:
   "uit"     no airco on: 0 kW (and the rest of the house is learned)
   "goed"    night (23-07 h) with a learned rest level: used to learn the airco
   "redelijk" rest level measured within the last hour: used to learn the airco
-  "grof"    daytime guess (other consumers unknown): shown, not learned from
+  "grof"    daytime guess (other consumers unknown, or the typical rest level of the known hours
+            for an hour never seen with the airco off): shown, not learned from
   None      no estimate (no meter, big consumer running, spike)
 """
 from __future__ import annotations
@@ -109,6 +110,15 @@ class AircoPowerEstimator:
             if other:
                 cands.append(_median(other))
                 night_ref = True
+        day_guess = False
+        if not cands:
+            # daytime hour never seen with the airco off (it runs all day): use the typical rest
+            # level of the hours that are known. Shown as a rough estimate ("grof"), never learned
+            # from, so a wrong guess cannot spoil the model.
+            known = [b for h, b in enumerate(self.base_h) if b is not None and self.base_n[h] >= 3]
+            if known:
+                cands.append(_median(known))
+                day_guess = True
         if not cands:
             self.est, self.quality, self.ref = None, None, None
             return None, None

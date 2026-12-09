@@ -691,7 +691,12 @@ class KlimaatMpcPanel extends HTMLElement {
       ${row("… daarna", num("global", "feed_in_price_next", s.feed_in_price_next, { step: 0.001, unit: "€/kWh" }), "Terugleververgoeding min terugleverkosten")}
       ${row("Gasprijs", num("global", "gas_price", s.gas_price, { step: 0.01, unit: "€/m³" }))}
       ${row("Rendement CV", num("global", "cv_efficiency", s.cv_efficiency, { step: 0.01, min: 0.5, max: 1.1 }), "0,95 = 95%")}
-      ${row("Basisverbruik huis", num("global", "base_load_kw", s.base_load_kw, { step: 0.05, unit: "kW" }), "Wordt automatisch geleerd als er een netsensor is")}`);
+      ${row("Basisverbruik huis", num("global", "base_load_kw", s.base_load_kw, { step: 0.05, unit: "kW" }), (() => {
+        const b = d.base_load;
+        if (!b || b.source === "instelling") return "Wordt automatisch geleerd als er een netsensor is" + (b && b.standby_hours ? ` (nog bezig: ${b.standby_hours} van 24 uur)` : "");
+        const kw = (v) => `${Math.round(v * 1000)} W`;
+        return `Nu gebruikt: ${kw(b.now_kw)} (${b.source === "geleerd" ? "geleerd gemiddelde voor dit uur" : "geleerd rustverbruik voor dit uur"}). Gemiddelde geleerd voor ${b.learned_hours}/24 uur, rustverbruik voor ${b.standby_hours}/24${b.standby_min_kw != null ? `, laagste ${kw(b.standby_min_kw)}` : ""}. Deze instelling geldt alleen voor uren zonder metingen.`;
+      })())}`);
     html += sect("⚖", "Comfort of zuinigheid", "Hogere comfort-weging = strakker op temperatuur. Hogere wisselstraf = nog minder airco-wijzigingen (minder gepiep).", `
       ${row("Weging comfort", num("global", "comfort_weight", s.comfort_weight, { step: 0.5 }), "€ per °C² per uur afwijking")}
       ${row("Straf per airco-wijziging", num("global", "switch_penalty", s.switch_penalty, { step: 0.05, unit: "€" }))}`);

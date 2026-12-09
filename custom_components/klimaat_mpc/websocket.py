@@ -15,6 +15,21 @@ def _mgr(hass: HomeAssistant):
     return hass.data.get(DOMAIN, {}).get("manager")
 
 
+def _base_load(mgr) -> dict[str, Any]:
+    """Household load without airco: value used now, where it comes from, learned hours."""
+    from homeassistant.util import dt as dt_util
+
+    h = dt_util.now().hour
+    val, src = mgr.base_load_info(h)
+    rest = mgr.airco_pw.base_h
+    return {
+        "now_kw": round(val, 3), "source": src,
+        "learned_hours": sum(1 for e in mgr.pv.base if e.count >= 36),
+        "standby_hours": mgr.airco_pw.learned_hours(),
+        "standby_min_kw": round(min(v for v in rest if v is not None), 3) if any(v is not None for v in rest) else None,
+    }
+
+
 def _state(mgr) -> dict[str, Any]:
     rooms = [mgr.room_summary(r) for r in mgr.sorted_rooms()]
     g = mgr.global_now or {}
@@ -32,6 +47,7 @@ def _state(mgr) -> dict[str, Any]:
         "home": mgr.home,
         "expected_return": mgr.expected_return(),
         "arrivals_learned": len(mgr.arrivals.arrivals),
+        "base_load": _base_load(mgr),
         "outdoor": g.get("To"),
         "cloud": g.get("cloud"),
         "ghi": round(g.get("ghi") or 0, 0),

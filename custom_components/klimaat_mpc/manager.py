@@ -124,6 +124,9 @@ def _slope_kh(ts: list[float], vs: list[float]) -> float:
     return 0.0 if sxx <= 0 else 3600.0 * sum((t - mt) * (v - mv) for t, v in zip(ts, vs)) / sxx
 
 
+BASE_MIN_N = 36  # 5-min samples in an hour of the day (3 days) before the learned household load is used
+
+
 class Room:
     """One area of the house."""
 
@@ -1054,36 +1057,60 @@ class KlimaatManager:
             g3.append(gg)
             ghi_l.append(ghi)
             pv_l.append(self.pv.forecast(when.hour, ghi, k * STEP_S / 3600))
-            base.append(self.pv.base_load(when.hour) if self.conf.get(CONF_GRID) else float(self.settings["base_load_kw"]))
+            base.append(self.base_load_at(when.hour))
             if self.prices:
                 price.append(price_at(self.prices, when, cur_price if k == 0 else fixed))
             else:
                 price.append(cur_price)
         return {"t0": t0, "tout": tout, "g3": g3, "ghi": ghi_l, "pv": pv_l, "price": price, "base": base}
 
+    def base_load_at(self, hour: int) -> float:
+        """Household load without the airco for an hour of the day (for the PV surplus).
+        Learned average (P1 + PV - airco) once there are enough measurements in that hour; until
+        then the learned standby of the house (minutes with the airco off), else the setting."""
+        return self.base_load_info(hour)[0]
+
+    def base_load_info(self, hour: int) -> tuple[float, str]:
+        if self.conf.get(CONF_GRID):
+            e = self.pv.base[hour]
+            if e.count >= BASE_MIN_N:
+                return e.value, "geleerd"
+            b = self.airco_pw.base_h[hour] if self.airco_pw.base_n[hour] >= 3 else None
+            if b is not None:
+                return b, "rust"
+        return float(self.settings["base_load_kw"]), "instelling"
+
     # ---------------------------------------------------------------- learning
     def _learn_global(self, now: datetime, g: dict[str, Any], reads: dict[str, dict[str, Any]]) -> None:
-        if g["pv"] is not None:
-            self.pv.learn(now.hour, g["ghi"], max(0.0, g["pv"]))
-            if g["grid"] is not None:
-                # the rest of the house = P1 + PV - airco. Only learn it when the airco part is
-                # known: an airco that runs with unknown power would be counted as household load
-                # (and make the PV surplus look much smaller than it is)
-                airco_kw = 0.0
-                known = True
-                for aid, room in self.rooms.items():
-                    r = reads.get(aid)
-                    if not room.airco or not r:
-                        continue
-                    pw = r.get("pw")
-                    if pw is None and r.get("pw_q") == "uit":
-                        pw = 0.0
-                    if pw is None and r.get("mode") not in (None, "off"):
-                        known = False
-                        break
-                    airco_kw += pw or 0.0
-                if known:
-                    self.pv.learn_base(now.hour, max(0.0, g["pv"] + g["grid"] - airco_kw))
+        pv = g["pv"]
+        if pv is not None:
+            self.pv.learn(now.hour, g["ghi"], max(0.0, pv))
+        elif (g.get("ghi") or 0) <= 5 or not self.conf.get(CONF_PV):
+            pv = 0.0  # night (many inverters go unavailable) or no panels
+        if pv is None or g.get("grid") is None:
+            return
+        # the rest of the house = P1 + PV - airco. Only learn it when the airco part is known: an
+        # airco that runs with unknown power would be counted as household load (and make the PV
+        # surplus look much smaller than it is). Aircos without their own meter: the P1 estimate,
+        # which is the total of all running ones (count it once).
+        airco_kw = 0.0
+        est_used = False
+        for aid, room in self.rooms.items():
+            r = reads.get(aid)
+            if not room.airco or not r:
+                continue
+            if room.conf.get(CONF_POWER) and r.get("pw") is not None:
+                airco_kw += r["pw"]
+                continue
+            if r.get("mode") in (None, "off") or r.get("pw_q") == "uit":
+                continue
+            if r.get("pw_q") in ("goed", "redelijk", "grof") and g.get("airco_pw") is not None:
+                if not est_used:
+                    airco_kw += g["airco_pw"]
+                    est_used = True
+                continue
+            return
+        self.pv.learn_base(now.hour, max(0.0, pv + g["grid"] - airco_kw))
 
     def _sample_room(self, room: Room, r: dict[str, Any], g: dict[str, Any], now: datetime, bucket: int) -> None:
         if r["T"] is None:

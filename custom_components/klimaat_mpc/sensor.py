@@ -35,7 +35,7 @@ ROOM_SENSORS: list[dict[str, Any]] = [
      "dc": SensorDeviceClass.TEMPERATURE, "value": lambda m, r: r.target_now()},
     {"key": "airco_setpoint", "name": "Airco-instelling (MPC)", "unit": UnitOfTemperature.CELSIUS,
      "dc": SensorDeviceClass.TEMPERATURE, "airco": True,
-     "value": lambda m, r: r.locked.get("sp") if r.locked else None},
+     "value": lambda m, r: r.airco_sp_now()},
     {"key": "predicted_1h", "name": "Voorspelling over 1 uur", "unit": UnitOfTemperature.CELSIUS,
      "dc": SensorDeviceClass.TEMPERATURE,
      "value": lambda m, r: round(_plan(r)["T"][4], 2) if _plan(r) else None},

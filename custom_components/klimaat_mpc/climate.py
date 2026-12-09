@@ -203,7 +203,7 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
         now = plan.get("now") or {}
         return {
             "regelmodus": "actief" if self._active else "observeren",
-            "airco_setpoint_advies": r.locked.get("sp") if r.locked else None,
+            "airco_setpoint_advies": r.airco_sp_now(),
             "reden": now.get("reason"),
             "override_tot": r.override["until"] if r.override else None,
             "bovengrens": r.high_now(),

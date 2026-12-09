@@ -257,6 +257,18 @@ class Room:
             return bool(self.settings.get("hidden"))
         return not (self.airco or self.cv)
 
+    def airco_sp_now(self) -> float | None:
+        """The airco setting the integration is holding right now: Constant draaien or warm-up
+        (high setting) when active, otherwise the planned setting of the current segment."""
+        if self.steady.get("active") and self.steady.get("sp") is not None:
+            return float(self.steady["sp"])
+        lk = self.locked
+        if not lk:
+            return None
+        if lk.get("warm") and lk.get("warm_sp") is not None:
+            return float(lk["warm_sp"])
+        return lk.get("sp")
+
     def target_now(self) -> float | None:
         if self.mgr.vacation_active() and (self.locked or {}).get("kind") in (None, "vacation"):
             return float(self.mgr.settings["vacation_temp"])
@@ -1104,6 +1116,15 @@ class KlimaatManager:
         if lk and lk.get("boost") and lk.get("boost_end") and lk["boost_end"] > time.time():
             fixed_boost = {"start": 0, "end": int(math.ceil((lk["boost_end"] - time.time()) / STEP_S)),
                            "delta": lk["boost"]}
+        lk_teff = lk.get("teff") if lk else None
+        st = room.steady
+        if lk and st.get("active") and st.get("key") == lk.get("key") and lk.get("mode") == "heat":
+            # Constant draaien holds the room on the target with its own (higher) setting: predict
+            # with that, not with the planned setting it replaced (seen: 18.5 planned, airco on 23,
+            # room steady on 20.15, prediction 19.4)
+            tgt = room.target_now()
+            if tgt is not None:
+                lk_teff = tgt
         init_state = {"heating": "heat", "cooling": "cool"}.get(r["act"] or "", "idle")
         prob = {
             "n": HORIZON, "dt": STEP_S / 3600, "t0": inputs["t0"], "step_s": STEP_S, "T0": r["T"],
@@ -1111,7 +1132,7 @@ class KlimaatManager:
             "feed_in": self.feed_in_now(), "gas_price": float(gs["gas_price"]),
             "cv_eff": float(gs["cv_efficiency"]),
             "segments": segs,
-            "locked": ({"key": lk["key"], "teff": lk.get("teff"), "mode": lk.get("mode"),
+            "locked": ({"key": lk["key"], "teff": lk_teff, "mode": lk.get("mode"),
                         "boost_delta": lk.get("boost") or 0.0} if lk else None),
             "fixed_boost": fixed_boost,
             "room_mode": rs["room_mode"], "setback_mode": rs["setback_mode"],

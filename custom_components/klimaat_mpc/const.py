@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.9.15"
+VERSION = "0.9.16"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -103,6 +103,8 @@ DEFAULT_ROOM = {
     # fan speed while the airco heats/cools at night or when away (auto = the airco decides)
     "night_fan": "low",
     "steady_mode": False,
+    # plan with the learned COP (from the P1 power) instead of the standard formula
+    "use_cop": False,
     "steady_fan": "low",
     "steady_sp": 23.0,
 }

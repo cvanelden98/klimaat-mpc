@@ -25,6 +25,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, add: AddEnt
         ents.append(OverrideSwitch(mgr, room))
         if room.airco:
             ents.append(RoomSwitch(mgr, room, "steady_mode", "Constant draaien", "mdi:fan-clock"))
+            ents.append(RoomSwitch(mgr, room, "use_cop", "Geleerde COP gebruiken", "mdi:flash-outline"))
             ents.append(RoomSwitch(mgr, room, "cool_adaptive", "Koelgrens volgt buitentemperatuur",
                                    "mdi:sun-thermometer"))
             sw = RoomSwitch(mgr, room, "action_reliable", "Airco-status betrouwbaar", "mdi:check-network")

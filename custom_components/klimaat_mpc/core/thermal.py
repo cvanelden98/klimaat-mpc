@@ -16,6 +16,7 @@ from __future__ import annotations
 import math
 from typing import Any, Sequence
 
+from .cop import CopLearner
 from .offset import OffsetLearner
 from .rls import EMA, RLS
 
@@ -46,6 +47,7 @@ class RoomModel:
         self.db_auto = EMA(1.2, alpha=0.05, lo=0.2, hi=4.0)
         self.cv_rate = EMA(2.5, alpha=0.03, lo=0.2, hi=10.0)
         self.elec_scale = EMA(1.0, alpha=0.02, lo=0.2, hi=5.0)
+        self.cop = CopLearner()  # learned COP (shown; used for planning only when the option is on)
         self.offset = OffsetLearner()
         # prediction accuracy bookkeeping
         self.mae = {"1h": EMA(0.0, alpha=0.02), "3h": EMA(0.0, alpha=0.02), "6h": EMA(0.0, alpha=0.02)}
@@ -131,6 +133,7 @@ class RoomModel:
             "elec_scale": self.elec_scale.value,
             "offset": self.offset.params(),
             "offset_quiet": self.offset.quiet_params(),
+            "cop_table": self.cop.table(),
         }
 
     def to_dict(self) -> dict[str, Any]:
@@ -145,6 +148,7 @@ class RoomModel:
             "cv_rate": self.cv_rate.to_dict(),
             "elec_scale": self.elec_scale.to_dict(),
             "offset": self.offset.to_dict(),
+            "cop": self.cop.to_dict(),
             "mae": {k: v.to_dict() for k, v in self.mae.items()},
             "bias": {k: v.to_dict() for k, v in self.bias.items()},
         }
@@ -162,6 +166,7 @@ class RoomModel:
         self.cv_rate.load(data.get("cv_rate"))
         self.elec_scale.load(data.get("elec_scale"))
         self.offset.load(data.get("offset"))
+        self.cop.load(data.get("cop"))
         for k, v in (data.get("mae") or {}).items():
             if k in self.mae:
                 self.mae[k].load(v)

@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from .offset import setpoint_from_params
+from .cop import cop_lookup
 from .thermal import cop_cool, cop_heat, simulate
 
 GAS_KWH_PER_M3 = 8.8
@@ -226,6 +227,7 @@ class _Planner:
         prm = p["params"]
         c_eff = prm["c_eff"]
         es = prm["elec_scale"]
+        cop_tab = prm.get("cop_table") if p.get("use_cop") else None
         price = p["price"]
         surplus = p["surplus"]
         feed = p["feed_in"]
@@ -242,7 +244,14 @@ class _Planner:
             if act:
                 to = p["tout"][k]
                 th = abs(act) * c_eff
-                elec = th / (cop_heat(to) if act > 0 else cop_cool(to)) * es
+                lc = None
+                if act > 0 and cop_tab:
+                    night = self.segs[segidx[k]]["kind"] in ("setback", "vacation")
+                    lc = cop_lookup(cop_tab, "laag" if (night and p.get("night_quiet")) else "auto", to)
+                if lc:
+                    elec = th / lc  # learned from measured power: no extra scale
+                else:
+                    elec = th / (cop_heat(to) if act > 0 else cop_cool(to)) * es
                 sp = surplus[k]
                 grid = elec - sp if elec > sp else 0.0
                 selfc = elec - grid

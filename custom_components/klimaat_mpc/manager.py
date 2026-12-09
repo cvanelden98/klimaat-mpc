@@ -61,7 +61,7 @@ from .core.price import normalise, parse_prices, price_at
 from .core.pv import PVForecaster
 from .core.schedule import build_segments, parse_time, adapt_cooling
 from .core.solar import CONDITION_CLOUDS, irradiance
-from .core.thermal import RoomModel
+from .core.thermal import RoomModel, cop_heat
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1126,6 +1126,7 @@ class KlimaatManager:
             "max_boost": float(gs["max_boost"]),
             "params": params, "init_state": init_state, "init_cv": bool(r["cv"]),
             "night_quiet": bool(room.airco) and _is_quiet(rs.get("night_fan") or "low"),
+            "use_cop": bool(rs.get("use_cop")),
             "baseline": baseline,
         }
         room.planning = True
@@ -1658,9 +1659,15 @@ class KlimaatManager:
             room.steady_wait = "wacht: nog te weinig metingen (5 min)"
             return False
         mean, slope, _ = tr
-        if not (-0.2 <= mean - target <= 0.4) or slope > 1.5 or slope < -1.0:
-            room.steady_wait = (f"wacht: kamer {mean:.1f} °C (trend {slope:+.1f} K/u); start zodra hij op "
-                                f"{target:.1f} °C is")
+        if lk.get("warm"):
+            room.steady_wait = f"wacht: eerst opwarmen (kamer {mean:.1f} °C)"
+            return False
+        # start as soon as the room is within reach of the target (further below: warm-up first);
+        # Constant draaien itself steps up when the room stays below the target
+        if not (-WARM_START < mean - target <= 0.4) or slope > 1.5 or slope < -1.0:
+            room.steady_wait = (f"wacht: kamer {mean:.1f} °C (trend {slope:+.1f} K/u); start zodra hij "
+                                f"tussen {target - WARM_START:.1f} en {target + 0.4:.1f} °C is en niet snel "
+                                "verandert")
             return False
         if room.changes_24h() >= int(rs["max_changes"]) + 2:
             room.steady_wait = "wacht: maximum aantal airco-wijzigingen voor vandaag bereikt"
@@ -1675,8 +1682,10 @@ class KlimaatManager:
         pred = room.steady_mem.predict(To, ghi, ladder)
         base_top = max(i for i, (f, _) in enumerate(ladder) if f == ladder[0][0])
         i = pred[0] if pred else base_top  # default: the configured setpoint with the chosen fan
-        if slope > 0.5 and i > 0:
+        if slope > 0.5 and mean >= target - 0.2 and i > 0:
             i -= 1  # still warming up (pre-heat momentum): start a little lower
+        lk.pop("warm_done", None)
+        lk.pop("wcold_since", None)
         room.steady = {"active": True, "key": lk["key"], "sp": None, "fan": None}
         sp, fan, _ = await self._steady_apply(room, ladder, i, target, now_ts)
         room.steady.update({"sp": sp, "fan": fan, "since": now_ts, "last_adj": now_ts, "dev_since": None,
@@ -2064,6 +2073,18 @@ class KlimaatManager:
                         "text": "Max. opwarmsnelheid: " + ", ".join(
                             f"{t} °C buiten {m.capacity('heat', t):.1f} °C/u" for t in (-10, -5, 0, 7)) +
                         f". Max. koelsnelheid bij 30 °C: {m.capacity('cool', 30):.1f} °C/u."})
+            rows = m.cop.summary()
+            if rows:
+                names = {"laag": "ventilator laag", "auto": "ventilator auto"}
+                parts = [f"{names.get(c, c)} {b}…{b + 4} °C buiten: {v:.1f} ({w:.0f}×)"
+                         for c, b, v, w in rows]
+                use = "gebruikt in het plan" if room.settings.get("use_cop") else \
+                    "alleen geleerd, het plan rekent nog met de standaardformule"
+                out.append({"title": "COP verwarmen (geschat)",
+                            "text": "Geleverde warmte (model) ÷ gemeten airco-stroom: " + "; ".join(parts) +
+                                    f". Standaardformule: {cop_heat(0):.1f} bij 0 °C, {cop_heat(7):.1f} bij 7 °C. "
+                                    "Absoluut ±25% onzeker (warmte via het nominale vermogen), onderling goed "
+                                    f"vergelijkbaar. Vanaf 6× per band betrouwbaar; {use}."})
             bp = m.balance_point(float(room.settings["day_temp"]))
             if bp is None:
                 out.append({"title": "CV-advies",

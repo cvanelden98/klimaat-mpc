@@ -316,6 +316,24 @@ def run() -> None:
     day0 = next(e for e in res["events"] if e["kind"] == "occupied")
     dayq = next(e for e in res_q["events"] if e["kind"] == "occupied")
     assert abs(day0["sp"] - dayq["sp"]) < 1e-6
+    # learned COP: learned per fan class/band, used by the planner only with use_cop
+    from core.cop import CopLearner, cop_lookup
+    cl = CopLearner()
+    for _ in range(10):
+        cl.add("laag", 3.0, 2.0, 0.5)
+        cl.add("auto", 3.0, 2.0, 0.8)
+    assert abs(cl.cop("laag", 2.0) - 4.0) < 1e-9 and abs(cl.cop("auto", 2.0) - 2.5) < 1e-9
+    assert cl.cop("laag", 20.0) is None
+    cl2 = CopLearner()
+    cl2.load(cl.to_dict())
+    assert cl2.table() == cl.table() and cop_lookup(cl.table(), "laag", 5.0) is not None
+    tab = {"laag": {"0": 8.0}, "auto": {"0": 8.0}}
+
+    r_on = optimise(dict(pb, use_cop=True, params=dict(prm, cop_table=tab)))
+    r_off = optimise(dict(pb, use_cop=False, params=dict(prm, cop_table=tab)))
+    k_on, k_off = r_on["cost"]["kwh"], r_off["cost"]["kwh"]
+    print("cop kwh on/off:", k_on, k_off)
+    assert k_off > 0 and k_on < k_off * 0.6, (k_on, k_off)  # COP 8 instead of ±3: far less electricity
     print("ALL CHECKS PASSED")
 
 

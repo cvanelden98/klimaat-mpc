@@ -93,6 +93,13 @@ def _kw(state: State | None) -> float | None:
     return v / 1000.0 if abs(v) > 50 else v
 
 
+QUIET_FANS = ("low", "silent", "quiet", "mute", "sleep", "lowest")
+
+
+def _is_quiet(fan: Any) -> bool:
+    return str(fan or "").lower() in QUIET_FANS
+
+
 def _airco_mode(state: str | None) -> str | None:
     if state in BAD:
         return None
@@ -1026,6 +1033,7 @@ class KlimaatManager:
             "sp": r["sp"] if room.airco else None, "mode": r["mode"] if room.airco else "off",
             "act": r["act"], "cv": r["cv"], "pw": r["pw"], "win": r["win"],
             "st": 1 if room.steady.get("active") else 0,
+            "fq": 1 if room.airco and _is_quiet((r.get("attrs") or {}).get("fan_mode")) else 0,
         }
         prev = room.samples[-1] if room.samples else None
         room.samples.append(s)
@@ -1080,7 +1088,9 @@ class KlimaatManager:
         if room.airco and r["sp"] is not None and r["mode"] in ("auto", "heat", "cool"):
             reg = "cool" if r["mode"] == "cool" else ("heat" if r["mode"] == "heat" else
                                                      ("heat" if r["T"] < r["sp"] + 0.5 else "cool"))
-            baseline = {"teff": room.model.offset.achieved(r["sp"], To0, reg), "mode": r["mode"]}
+            baseline = {"teff": room.model.offset.achieved(r["sp"], To0, reg,
+                                                           _is_quiet((r.get("attrs") or {}).get("fan_mode"))),
+                        "mode": r["mode"]}
         else:
             baseline = {"teff": None, "mode": "off"}
         fixed_boost = None
@@ -1112,6 +1122,7 @@ class KlimaatManager:
             "solar_boost": bool(gs["solar_boost"]) and self.conf.get(CONF_PV) is not None,
             "max_boost": float(gs["max_boost"]),
             "params": params, "init_state": init_state, "init_cv": bool(r["cv"]),
+            "night_quiet": bool(room.airco) and _is_quiet(rs.get("night_fan") or "low"),
             "baseline": baseline,
         }
         room.planning = True
@@ -1319,8 +1330,8 @@ class KlimaatManager:
 
     async def _fan_policy(self, room: Room, r: dict[str, Any], now_ts: float, lk: dict[str, Any]) -> None:
         """Night/away: the chosen quiet fan (default low). Day and pre-heat: auto (full power when
-        needed). When the room drops >1 K below the planned night level for 20 min (frost, many
-        defrost cycles) the fan goes to auto for the rest of that night segment. A fan speed the
+        needed). When the room drops 0.3 K below the night temperature (the real minimum) for 20 min
+        the fan goes to auto for the rest of that night segment. A fan speed the
         user chose in HomeKit (fan_until) is left alone. Retried at most every 15 min, because a
         cloud airco that was (just) off ignores a fan command."""
         if room.fan_until > now_ts or r.get("mode") not in ("heat", "cool"):
@@ -1329,14 +1340,15 @@ class KlimaatManager:
         want = "auto"
         if night:
             want = str(room.settings.get("night_fan") or "low")
-            teff = lk.get("teff")
-            if r.get("T") is not None and teff is not None and lk.get("mode") == "heat" \
-                    and r["T"] < float(teff) - 1.0:
+            # the night/away temperature is the real minimum (the planned level may lie higher)
+            lim = float(self.settings["vacation_temp"]) if lk.get("kind") == "vacation" \
+                else float(room.settings["night_temp"])
+            if r.get("T") is not None and lk.get("mode") == "heat" and r["T"] < lim - 0.3:
                 lk.setdefault("cold_since", now_ts)
                 if now_ts - lk["cold_since"] >= 1200 and not lk.get("fan_boost"):
                     lk["fan_boost"] = True
-                    room.add_log(f"Kamer {r['T']:.1f} °C blijft ruim onder het nachtniveau "
-                                 f"({float(teff):.1f} °C, vorst/ontdooien?) → ventilator op automatisch", True, "plan")
+                    room.add_log(f"Kamer {r['T']:.1f} °C zakt onder de nachttemperatuur ({lim:.1f} °C) "
+                                 "→ ventilator op automatisch (meer vermogen)", True, "plan")
             else:
                 lk.pop("cold_since", None)
             if lk.get("fan_boost"):
@@ -1606,7 +1618,10 @@ class KlimaatManager:
         new_teff = float(lk["teff"]) + corr
         To = r.get("To") or (self.global_now.get("To") or 10.0)
         regime = "heat" if cold else "cool"
-        sp = room.round_sp(room.model.offset.setpoint_for(new_teff + (lk.get("boost") or 0), To, regime) + corr * 0.5)
+        quiet = (kind in ("setback", "vacation") and not lk.get("fan_boost")
+                 and _is_quiet(rs.get("night_fan") or "low"))
+        sp = room.round_sp(room.model.offset.setpoint_for(new_teff + (lk.get("boost") or 0), To, regime, quiet)
+                           + corr * 0.5)
         if lk.get("sp") is not None and abs(sp - lk["sp"]) < 0.25:
             sp = room.round_sp(lk["sp"] + (room.airco_step() if cold else -room.airco_step()))
         lk["teff"] = new_teff
@@ -1892,7 +1907,10 @@ class KlimaatManager:
                 parts = ", ".join(f"{t['setpoint']:.0f}→{t['achieved']:.1f}" for t in tbl[::2])
                 out.append({"title": f"Airco-offset ({label})",
                             "text": f"Ingesteld → werkelijk bij {To:.0f} °C buiten: {parts}. "
-                                    f"Gebaseerd op {cnt} stabiele periodes."})
+                                    f"Gebaseerd op {cnt} stabiele periodes."
+                                    + (f" Met de ventilator stil/laag ({int(m.offset.quiet[reg][1])} periodes): "
+                                       f"{m.offset.quiet_shift(reg):+.1f} °C."
+                                       if m.offset.quiet[reg][1] >= 1 else "")})
             out.append({"title": "Airco-capaciteit",
                         "text": "Max. opwarmsnelheid: " + ", ".join(
                             f"{t} °C buiten {m.capacity('heat', t):.1f} °C/u" for t in (-10, -5, 0, 7)) +

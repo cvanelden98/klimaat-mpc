@@ -70,7 +70,7 @@ def _idle_by_offset(model: RoomModel, s: dict[str, Any]) -> tuple[float, float, 
     if sp is None or T is None or To is None or mode not in ("heat", "cool"):
         return 0.0, 0.0, False
     margin = 0.6 if model.offset.count(mode) >= 30 else 1.0
-    teff = model.offset.achieved(sp, To, mode)
+    teff = model.offset.achieved(sp, To, mode, bool(s.get("fq")))
     if mode == "heat" and T > teff + margin:
         return 0.0, 0.0, True
     if mode == "cool" and T < teff - margin:
@@ -128,7 +128,7 @@ def learn_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: fl
         regime = "heat" if heat >= cool else "cool"
         if heat == 0 and cool == 0:
             regime = "heat" if Tm < sp + 0.5 else "cool"
-        teff = model.offset.achieved(sp, To, regime)
+        teff = model.offset.achieved(sp, To, regime, bool(last.get("fq")))
         err = teff - Tm
         if heat >= 0.95 and err > 1.0 and cv == 0:
             model.learn_capacity("heat", slope, Tm, To, g)
@@ -201,8 +201,11 @@ def offset_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: f
         regime = "heat"
     elif mode == "cool":
         regime = "cool"
-    err = model.offset.add_sample(sp, To, Tm, regime)
-    return {"sp": sp, "achieved": Tm, "To": To, "regime": regime, "err": err}
+    quiet = bool(win[-1].get("fq"))
+    if any(bool(s.get("fq")) != quiet for s in win):
+        return None  # fan speed changed within the window
+    err = model.offset.add_sample(sp, To, Tm, regime, quiet)
+    return {"sp": sp, "achieved": Tm, "To": To, "regime": regime, "err": err, "quiet": quiet}
 
 
 def score_predictions(model: RoomModel, pending: list[dict[str, Any]], now_ts: float, T_now: float | None) -> list[dict[str, Any]]:

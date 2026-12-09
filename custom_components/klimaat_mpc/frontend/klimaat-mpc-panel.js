@@ -722,7 +722,7 @@ class KlimaatMpcPanel extends HTMLElement {
         if (r.airco) {
           html += `<h4>Airco</h4>
         ${row("Gedrag nacht/afwezig", selx("setback_mode", rs.setback_mode, SETBACK_LABEL, r.area_id))}
-        ${r.airco ? row("Ventilator 's nachts", selx("night_fan", rs.night_fan || "low", { auto: "Automatisch", low: "Laag", silent: "Stil" }, r.area_id), "Stiller en rustiger draaien 's nachts. Voorverwarmen en overdag: automatisch. Zakt de kamer 's nachts >1 °C onder het nachtniveau (vorst, veel ontdooien), dan gaat hij alsnog op automatisch") : ""}
+        ${r.airco ? row("Ventilator 's nachts", selx("night_fan", rs.night_fan || "low", { auto: "Automatisch", low: "Laag", silent: "Stil" }, r.area_id), "Stiller en rustiger draaien 's nachts. Voorverwarmen en overdag: automatisch. Zakt de kamer 's nachts onder de nachttemperatuur, dan gaat hij alsnog op automatisch (meer vermogen)") : ""}
         ${row("Airco-status betrouwbaar", chk("room", "action_reliable", rs.action_reliable !== false, r.area_id), "Uit als de airco altijd 'verwarmt' meldt (bijv. AC Freedom/AUX). MPC leert dan alleen uit de kamertemperatuur")}
         ${row("Koelgrens volgt buitentemperatuur", chk("room", "cool_adaptive", rs.cool_adaptive !== false, r.area_id), "Op hete dagen gaat de bovengrens omhoog: +0,5 °C per graad dat het buiten warmer wordt dan de drempel, tot het maximum. Koelen naar 23 °C bij 34 °C buiten is niet prettig en kost veel")}
         ${rs.cool_adaptive !== false ? row("… stijgt vanaf buiten", num("room", "cool_adapt_start", rs.cool_adapt_start ?? 26, { unit: C }, r.area_id)) + row("… tot maximaal", num("room", "cool_adapt_max", rs.cool_adapt_max ?? 26, { unit: C }, r.area_id)) : ""}

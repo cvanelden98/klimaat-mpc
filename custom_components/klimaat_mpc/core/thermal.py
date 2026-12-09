@@ -130,6 +130,7 @@ class RoomModel:
             "c_eff": self.c_eff(),
             "elec_scale": self.elec_scale.value,
             "offset": self.offset.params(),
+            "offset_quiet": self.offset.quiet_params(),
         }
 
     def to_dict(self) -> dict[str, Any]:

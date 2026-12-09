@@ -268,6 +268,54 @@ def run() -> None:
     n_before = m2.passive.count
     info = learn_step(m2, night(off + 0.3, 17.5))
     assert "passief" not in info["learned"] and m2.passive.count == n_before, info
+
+    # quiet night fan: learned as a separate shift, the auto-fan model stays as it was
+    from core.offset import OffsetLearner, setpoint_from_params
+    ol = OffsetLearner()
+    for _ in range(60):
+        ol.add_sample(20.0, 7.0, 21.0, "heat")
+    th = list(ol.models["heat"].theta)
+    for _ in range(20):
+        ol.add_sample(17.5, 7.0, ol.achieved(17.5, 7.0, "heat") - 0.8, "heat", quiet=True)
+    assert ol.models["heat"].theta == th, "quiet samples must not touch the auto-fan model"
+    assert -0.8 < ol.quiet_shift("heat") < -0.6, ol.quiet_shift("heat")
+    sp_q = ol.setpoint_for(18.0, 7.0, "heat", quiet=True)
+    assert abs(ol.achieved(sp_q, 7.0, "heat", quiet=True) - 18.0) < 0.05
+    assert abs(setpoint_from_params(ol.params(), 18.0, 7.0, "heat", ol.quiet_shift("heat")) - sp_q) < 1e-6
+    ol2 = OffsetLearner()
+    ol2.load(ol.to_dict())
+    assert abs(ol2.quiet_shift("heat") - ol.quiet_shift("heat")) < 1e-9
+
+    # night level and pre-heat are searched together: with a cold night the plan must not get
+    # stuck on a warm night level (seen 2026-12-08: 19 °C held while the night temperature was 17)
+    prm = {"a": 0.0798, "sE": 0.4, "sS": 0.769, "sW": 0.387, "c0": 0.043, "qh": [2, 0.04], "qc": [2, -0.03],
+           "tau": 0.6, "db_h": 0.4, "db_c": 0.4, "db_auto": 1.2, "q_cv": 2.5, "c_eff": 1.75, "elec_scale": 1,
+           "offset": {"heat": [0.9, -0.2, 0.1], "cool": [0, 0, 0]}, "offset_quiet": {"heat": 0.0, "cool": 0.0}}
+    def sg(key, kind, s, e):
+        if kind == "occupied":
+            return {"key": key, "kind": kind, "start": s, "end": e, "target": 20.0, "low": 20.0, "high": 23.0, "day": 20.0}
+        return {"key": key, "kind": kind, "start": s, "end": e, "target": 17.0, "low": 17.0, "high": 26.0, "day": 20.0}
+    nn = 120
+    pb = {"n": nn, "dt": 0.25, "t0": 0, "step_s": 900, "T0": 20.0, "tout": [6.0] * nn, "g3": [[0, 0, 0]] * nn,
+          "surplus": [0.0] * nn, "price": [0.31] * nn, "feed_in": 0.31, "gas_price": 1.66, "cv_eff": 0.95,
+          "segments": [sg("sb", "setback", 0, 48), sg("occ", "occupied", 48, 96), sg("sb2", "setback", 96, 120)],
+          "locked": None, "fixed_boost": None, "room_mode": "auto", "setback_mode": "optimal",
+          "has_airco": True, "has_cv": False, "cv_strategy": "assist", "cv_primary_below": -10,
+          "preheat_max_steps": 12, "coast_max_steps": 4, "max_changes": 8, "switch_penalty": 0.1,
+          "comfort_weight": 2.0, "comfort_tol": 0.3, "solar_boost": False, "max_boost": 1.0,
+          "params": prm, "init_state": "idle", "init_cv": False, "baseline": None}
+    res = optimise(pb)
+    night_lvl = res["events"][0]["teff"]
+    assert night_lvl <= 18.0, res["events"]
+    assert any(e["reason"] == "voorverwarmen" for e in res["events"]), res["events"]
+    # quiet night fan: a higher airco setting for the same night level, day setting unchanged
+    pb_q = dict(pb, night_quiet=True, params=dict(prm, offset_quiet={"heat": -0.8, "cool": 0.0}))
+    res_q = optimise(pb_q)
+    e0, eq = res["events"][0], res_q["events"][0]
+    assert eq["teff"] == e0["teff"] and abs(eq["sp"] - e0["sp"] - 0.8 / 0.8) < 0.05, (e0, eq)
+    day0 = next(e for e in res["events"] if e["kind"] == "occupied")
+    dayq = next(e for e in res_q["events"] if e["kind"] == "occupied")
+    assert abs(day0["sp"] - dayq["sp"]) < 1e-6
     print("ALL CHECKS PASSED")
 
 

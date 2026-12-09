@@ -86,12 +86,15 @@ def _segment_setup(prob: dict[str, Any], seg: dict[str, Any]) -> dict[str, Any]:
             opts = [(t, amode)]
     elif kind == "setback":
         mode = rm if rm in ("heat", "cool") else regime
+        # half steps: the airco swings a deadband below its level, so "night temperature + 0.5" is
+        # often the cheapest level that keeps the room above the night minimum
+        steps = (0.0, 0.5, 1.0, 1.5, 2.0)
         if sreg == "heat":
             base = seg["low"]
-            lv = [base + i for i in (0.0, 1.0, 2.0) if base + i <= seg.get("day", base + 3) - 0.5] or [base]
+            lv = [base + i for i in steps if base + i <= seg.get("day", base + 3) - 0.5] or [base]
         else:
             base = seg["high"]
-            lv = [base - i for i in (0.0, 1.0, 2.0) if base - i >= seg.get("day", base - 3) + 0.5] or [base]
+            lv = [base - i for i in steps if base - i >= seg.get("day", base - 3) + 0.5] or [base]
         opts = [(lvl, mode) for lvl in lv]
         if prob["setback_mode"] == "optimal":
             opts.append((None, "off"))
@@ -321,17 +324,25 @@ class _Planner:
             for i in range(len(self.segs)):
                 if i == 0 and self.locked_first:
                     continue
+                # a lower night/away level only pays off together with an earlier pre-heat of the
+                # next day segment: search those two jointly (one at a time gets stuck on a warm night)
+                joint = (self.segs[i]["kind"] != "occupied" and i + 1 < len(self.segs)
+                         and len(self.shift_range(i + 1)) > 1)
+                nxt = self.shift_range(i + 1) if joint else [None]
                 for sh in self.shift_range(i):
                     for oi in range(len(self.setup[i]["opts"])):
-                        if (sh, oi) == choice[i]:
-                            continue
-                        c2 = list(choice)
-                        c2[i] = (sh, oi)
-                        v = self.evaluate(c2, None)
-                        if v < best - 1e-6:
-                            best = v
-                            choice = c2
-                            improved = True
+                        for sh2 in nxt:
+                            c2 = list(choice)
+                            c2[i] = (sh, oi)
+                            if sh2 is not None:
+                                c2[i + 1] = (sh2, choice[i + 1][1])
+                            if c2 == choice:
+                                continue
+                            v = self.evaluate(c2, None)
+                            if v < best - 1e-6:
+                                best = v
+                                choice = c2
+                                improved = True
             if not improved:
                 break
         boost = None
@@ -403,7 +414,11 @@ def optimise(prob: dict[str, Any]) -> dict[str, Any]:
             reg = "heat"
         # use the mean outdoor temperature of the coming 3 h (airco settles slowly)
         win = tout[k:k + 12] or [tout[k]]
-        return setpoint_from_params(offs, teff[k], sum(win) / len(win), reg)
+        # night/away with a quiet fan: the airco reaches less than with its fan on auto
+        qs = 0.0
+        if prob.get("night_quiet") and pl.segs[segidx[k]]["kind"] in ("setback", "vacation"):
+            qs = (prob["params"].get("offset_quiet") or {}).get(reg, 0.0)
+        return setpoint_from_params(offs, teff[k], sum(win) / len(win), reg, qs)
 
     def reason(k: int) -> str:
         i = segidx[k]

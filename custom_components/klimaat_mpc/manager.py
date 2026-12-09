@@ -1712,6 +1712,9 @@ class KlimaatManager:
         if await self._regime_switch(room, r, now_ts, active):
             return
         lk = room.locked
+        if lk is None:
+            # cleared earlier in this tick (Constant draaien stopped, re-apply pending)
+            return
         rs = room.settings
         hyst = float(rs["emergency_hyst"])
         kind = lk.get("kind")

@@ -1681,7 +1681,10 @@ class KlimaatManager:
             return False
         ladder = self._steady_ladder(room, target)
         pred = room.steady_mem.predict(To, ghi, ladder)
-        base_top = max(i for i, (f, _) in enumerate(ladder) if f == ladder[0][0])
+        # default: the configured fan at the configured setpoint (the ladder may start with "silent")
+        bf = str(rs.get("steady_fan") or "low").lower()
+        base_top = max((i for i, (f, _) in enumerate(ladder) if f == bf),
+                       default=max(i for i, (f, _) in enumerate(ladder) if f == ladder[0][0]))
         i = pred[0] if pred else base_top  # default: the configured setpoint with the chosen fan
         if slope > 0.5 and mean >= target - 0.2 and i > 0:
             i -= 1  # still warming up (pre-heat momentum): start a little lower

@@ -1,4 +1,4 @@
-{
+﻿{
   "domain": "klimaat_mpc",
   "name": "Klimaat MPC",
   "codeowners": ["@cvanelden98"],
@@ -10,5 +10,5 @@
   "issue_tracker": "https://github.com/cvanelden98/klimaat-mpc/issues",
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.9.13"
+  "version": "0.9.14"
 }

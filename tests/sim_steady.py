@@ -123,4 +123,28 @@ async def main():
     # summary for the test runner
     tot = len(hass.calls)
     print(f"totaal airco-commando's: {tot}")
+    await handover_full_budget()
+
+async def handover_full_budget():
+    """10-12: warm-up done (room 20.0, still rising ~1.5 K/h) while the 24 h change budget is full:
+    Constant draaien must take over anyway instead of the planned setting (18.5) coming back."""
+    global T, t
+    t += 86400
+    room.steady = {}; room.steady_retry = 0
+    room.changes[:] = [t - 1200 * i for i in range(1, 20)]  # 19 changes in the last 24 h (budget full)
+    room.locked = {"key": "occ:hand", "kind": "occupied", "mode": "heat", "sp": 18.5, "warm_done": t}
+    hass.airco.state = "heat"; hass.airco.attributes.update({"temperature": 23.0, "fan_mode": "auto"})
+    room.samples[:] = [{"t": t - 300 * (6 - i), "T": 19.75 + 0.04 * i} for i in range(7)]
+    T = 20.0
+    r = {"T": T, "available": True, "mode": "heat", "sp": 23.0, "act": None}
+    started = await mgr._steady(room, r, t, True, room.locked, False)
+    print(f"overdracht na opwarmen met vol budget: {'Constant draaien gestart' if started else room.steady_wait}"
+          f" → airco {hass.airco.attributes['temperature']} °C, ventilator {hass.airco.attributes['fan_mode']}")
+    assert started, room.steady_wait
+    # without the warm-up hand-over the budget still applies
+    room.steady = {}
+    room.locked = {"key": "occ:hand2", "kind": "occupied", "mode": "heat", "sp": 18.5}
+    assert not await mgr._steady(room, r, t, True, room.locked, False)
+    assert "maximum" in (room.steady_wait or ""), room.steady_wait
+    print("OVERDRACHT OK")
 asyncio.run(main())

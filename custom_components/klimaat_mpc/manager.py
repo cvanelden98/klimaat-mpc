@@ -1758,14 +1758,20 @@ class KlimaatManager:
         if lk.get("warm"):
             room.steady_wait = f"wacht: eerst opwarmen (kamer {mean:.1f} °C)"
             return False
+        # right after warm-up: hand over directly. The airco is changed anyway (otherwise back to the
+        # planned setting, which is what leaves the room just below the target), so the change budget
+        # does not apply, and the room is still rising from the warm-up (seen 10-12: budget full ->
+        # back to 18.5 -> room sank from 20.2 to 19.4)
+        handover = lk.get("warm_done") is not None
+        max_slope = 3.0 if handover else 1.5
         # start as soon as the room is within reach of the target (further below: warm-up first);
         # Constant draaien itself steps up when the room stays below the target
-        if not (-WARM_START < mean - target <= 0.4) or slope > 1.5 or slope < -1.0:
+        if not (-WARM_START < mean - target <= 0.4) or slope > max_slope or slope < -1.0:
             room.steady_wait = (f"wacht: kamer {mean:.1f} °C (trend {slope:+.1f} K/u); start zodra hij "
                                 f"tussen {target - WARM_START:.1f} en {target + 0.4:.1f} °C is en niet snel "
                                 "verandert")
             return False
-        if room.changes_24h() >= int(rs["max_changes"]) + 6:  # see _warmup: looser limit
+        if not handover and room.changes_24h() >= int(rs["max_changes"]) + 6:  # see _warmup: looser limit
             room.steady_wait = "wacht: maximum aantal airco-wijzigingen voor vandaag bereikt"
             return False
         room.steady_wait = None

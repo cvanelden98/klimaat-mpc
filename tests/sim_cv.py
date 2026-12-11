@@ -20,13 +20,13 @@ def mk():
     room.target_now=lambda:20.0
     room.add_log=lambda t,a,k="": room.logs.append(t)
     return room
-async def scen(name, rise_kh, T0, defrost_every=None, minutes=150):
+async def scen(name, rise_kh, T0, defrost_every=None, minutes=150, profile=None):
     room=mk(); T=T0; first=None
     for m in range(minutes):
         ts=m*60.0
         if defrost_every and m % defrost_every == 0 and m>0:
             room.defrost.last_ts=ts  # defrost happening now
-        T += rise_kh/60
+        T += (profile(m) if profile else rise_kh)/60
         if m%5==0: room.samples.append({"t":ts,"T":T})
         r={"T":T,"act":"heating","mode":"heat","sp":23.0,"pw":1.3}
         await mgr._control_cv(room, r, ts, False)
@@ -42,5 +42,9 @@ async def main():
     assert c is not None
     d=await scen("bijna op doel 19,6 en traag", 0.2, 19.6)
     assert d is None
+    # real case 11 Dec: room falls 19.8 -> 18.7 in an hour, then the airco catches up at ~1.5 K/h:
+    # once it is rising clearly the CV is not needed (it called the CV at 09:46 before)
+    e=await scen("eerst dalen, dan weer stijgen", 0, 19.8, profile=lambda m: -1.1 if m < 60 else 1.5, minutes=110)
+    assert e is None or e < 60
     print("CV OK")
 asyncio.run(main())

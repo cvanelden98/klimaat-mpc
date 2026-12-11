@@ -2024,12 +2024,22 @@ class KlimaatManager:
             # rise over the last hour (defrosts included: that is what the airco really achieves)
             sm = [x for x in list(room.samples)[-13:] if x.get("T") is not None]
             slope = _slope_kh([x["t"] for x in sm], [x["T"] for x in sm]) if len(sm) >= 6 else None
+            # ...but when the room is clearly rising again now (e.g. after a dip), judge on that:
+            # an hour that started with a fall must not call the CV while the airco is catching up
+            ss = sm[-5:]
+            if slope is not None and len(ss) >= 4:
+                short = _slope_kh([x["t"] for x in ss], [x["T"] for x in ss])
+                if short is not None and short > slope:
+                    slope = short
             gap = target - T
             eta = None if slope is None else (0.0 if gap <= 0 else (gap / slope * 60.0 if slope > 0.05 else float("inf")))
             room.cv_eta = None if eta is None else (round(eta) if eta != float("inf") else -1)
             max_eta = float(rs.get("cv_max_eta") or 120)
             defrosting = room.defrost.active(now_ts)
-            struggling = heating_hard and gap > 0.5 and eta is not None and eta > max_eta
+            # and only when MPC really pushes the airco: if it holds it back (set point close to the
+            # room) the answer is a higher airco setting, not gas
+            pushed = r.get("sp") is None or r["sp"] >= T + 2.5
+            struggling = heating_hard and pushed and gap > 0.5 and eta is not None and eta > max_eta
             if struggling and not defrosting:
                 if room.cv_assist_since is None:
                     room.cv_assist_since = now_ts

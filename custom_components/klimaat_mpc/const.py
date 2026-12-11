@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.9.25"
+VERSION = "0.9.26"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 

@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "custom_components" / "klimaat_mpc"))
 
-from core.defrost import DefrostLearner, prior_rate  # noqa: E402
+from core.defrost import DEF_MIN, DefrostLearner, prior_rate  # noqa: E402
 from core.thermal import RoomModel, simulate  # noqa: E402
 
 
@@ -29,7 +29,7 @@ def main() -> None:
         amb = 23.0
         ph = minute % 50
         if 30 <= ph < 36:
-            amb = 19.5 + (ph - 30) * 0.4  # sudden drop, slowly back up
+            amb = 12.0 + (ph - 30) * 1.5  # sudden drop below the room, slowly back up
         room = 19.8 + 0.001 * minute
         if d.observe(t, True, amb, room, 0.5, 94):
             events += 1
@@ -43,6 +43,33 @@ def main() -> None:
         amb = 22.0 if minute < 30 else 18.0
         room = 20.0 - (0.0 if minute < 30 else 0.8)
         assert not d2.observe(minute * 60.0, heating, amb, room, 0.5, 94)
+    # real case 10 Dec 14:10 / 11 Dec 03:35: airco idles at set point 16 (room 17.6), its own sensor
+    # jumps 19.1 -> 15.7 while the compressor makes a short run: NOT a defrost
+    d5 = DefrostLearner()
+    for minute in range(90):
+        amb = 19.1 if minute < 40 else 15.7
+        pw = 1.1 if 35 <= minute < 50 else 0.03
+        assert not d5.observe(minute * 60.0, True, amb, 17.6, 1.0, 96, "heating", 16.0, pw)
+    # the offset between airco sensor and room differs a lot by itself (+4 K while heating):
+    # a fall from 25.5 to 22.1 with the room at 20.5 stays above the room -> no defrost
+    d6 = DefrostLearner()
+    for minute in range(90):
+        amb = 25.5 if minute < 40 else 22.1
+        assert not d6.observe(minute * 60.0, True, amb, 20.5, 1.0, 92, "heating", 23.0, None)
+    # power signature: heating hard at 1.2 kW, 6 minutes collapse to 0.1 kW, back -> defrost
+    d7 = DefrostLearner()
+    hits = []
+    for minute in range(120):
+        pw = 0.1 if minute % 45 in range(30, 36) else 1.2
+        if d7.observe(minute * 60.0, True, 22.0, 19.0, 0.5, 95, "heating", 23.0, pw):
+            hits.append(minute)
+    print(f"vermogenspatroon: ontdooien herkend op minuut {hits}, duur ±{d7.dur_min:.1f} min")
+    assert len(hits) == 2 and d7.dur_min > DEF_MIN - 0.1
+    # the compressor stops for 40 min (set point reached / airco off): not a defrost
+    d8 = DefrostLearner()
+    for minute in range(120):
+        pw = 1.2 if minute < 30 else 0.05
+        assert not d8.observe(minute * 60.0, True, 22.0, 19.0, 0.5, 95, "heating", 23.0, pw)
     # hvac_action "defrosting" counts directly
     d3 = DefrostLearner()
     assert d3.observe(600.0, True, None, None, 1.0, 90, "defrosting")

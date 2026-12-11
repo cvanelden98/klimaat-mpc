@@ -6,10 +6,16 @@ therefore needs far more defrosts than a dry day at -3 °C. During a defrost the
 heating (it even takes some heat from the room) and afterwards it reheats its coil, so the
 effective heat output and the COP drop.
 
-Detection (any of):
+Detection, only while the airco really has to heat (set point >= 1 K above the room) — an airco
+that just idles at a low set point also lets its own sensor drop a few degrees, and the offset
+between the indoor unit's sensor and the room easily differs 2-4 K by itself:
 * the airco reports hvac_action "defrosting";
-* the airco's own sensor (indoor unit) suddenly drops >= 2 K within 15 minutes while it has
-  been heating for at least 10 minutes and the room sensor stays (almost) level.
+* the power (P1 estimate, every few seconds) collapses from > 0.5 kW to < 0.25 kW for 2-15 minutes
+  and comes back, while the room is still far below the set point (the compressor would not stop
+  there by itself). This also gives the duration of a defrost;
+* the airco's own sensor (updates only every ~30 min) falls >= 3 K below its own value of just
+  before AND below the room temperature (while heating it normally reads warmer than the room),
+  while the room sensor stays (almost) level.
 
 Learning: per outdoor temperature band (2 K) and relative humidity band, the number of defrosts
 per heating hour and the time lost per defrost. Until there are enough heating hours in a band a
@@ -22,7 +28,9 @@ from typing import Any
 
 T_LO, T_HI, T_STEP = -14.0, 10.0, 2.0
 RH_EDGES = (75.0, 88.0)  # <75 dry, 75-88 humid, >=88 very humid
-DROP_K = 2.0
+DROP_K = 3.0
+HARD_GAP = 1.0  # set point this far above the room = the airco must really heat
+PW_RUN, PW_DIP = 0.5, 0.25  # kW
 PRIOR_W_H = 4.0  # pseudo heating hours of the prior per band
 DEF_MIN = 8.0  # minutes lost per defrost (stop + reheating the coil) until learned
 MAX_LOSS = 0.45
@@ -74,6 +82,9 @@ class DefrostLearner:
         self.pre_amb: float | None = None
         self.heat_since: float | None = None
         self.last_tick: float | None = None
+        self.pw_buf: deque[tuple[float, float]] = deque(maxlen=30)
+        self.dip_since: float | None = None
+        self.hard_since: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"hours": [[round(v, 3) for v in r] for r in self.hours],
@@ -82,8 +93,20 @@ class DefrostLearner:
                 "recent": self.recent[-50:]}
 
     # ------------------------------------------------------------ detection
+    def _register(self, ts: float, to: float | None, rh: float | None) -> bool:
+        if self.last_ts and ts - self.last_ts <= 1200:
+            return False
+        self.last_ts = ts
+        self.n_total += 1
+        self.recent.append(ts)
+        self.recent = self.recent[-50:]
+        if to is not None:
+            self.events[_tbin(to)][_hbin(rh)] += 1.0
+        return True
+
     def observe(self, ts: float, heating: bool, amb: float | None, room_T: float | None,
-                to: float | None, rh: float | None, action: str | None = None) -> bool:
+                to: float | None, rh: float | None, action: str | None = None,
+                sp: float | None = None, pw: float | None = None) -> bool:
         """Call every minute. Returns True when a new defrost was detected."""
         dt_h = 0.0 if self.last_tick is None else max(0.0, min(5.0, (ts - self.last_tick) / 60.0)) / 60.0
         self.last_tick = ts
@@ -93,6 +116,34 @@ class DefrostLearner:
         else:
             self.heat_since = None
         self.buf.append((ts, amb, room_T, heating))
+        # must the airco really heat? (set point well above the room)
+        hard = heating and (sp is None or room_T is None or sp - room_T >= HARD_GAP)
+        if hard:
+            if self.hard_since is None:
+                self.hard_since = ts
+        else:
+            self.hard_since = None
+            self.dip_since = None
+        new_pw = False
+        if pw is not None:
+            # power signature: running -> short collapse -> running again
+            before = [p for t, p in self.pw_buf if ts - t <= 900]
+            self.pw_buf.append((ts, pw))
+            if self.dip_since is None:
+                if (hard and self.hard_since is not None and ts - self.hard_since >= 900
+                        and (to is None or to < 7.0) and len(before) >= 5
+                        and sum(before) / len(before) > PW_RUN and pw < PW_DIP):
+                    self.dip_since = ts
+            elif pw > PW_RUN:
+                mins = (ts - self.dip_since) / 60.0
+                self.dip_since = None
+                if 2.0 <= mins <= 15.0:
+                    self.dur_min += 0.25 * (mins + 2.0 - self.dur_min)  # + reheating the coil
+                    new_pw = self._register(ts - mins * 60.0, to, rh)
+            elif ts - self.dip_since > 900:
+                self.dip_since = None  # too long: the airco stopped, not a defrost
+        if new_pw:
+            return True
         # heating time per weather band (the denominator of the rate)
         if heating and to is not None and dt_h > 0:
             i, j = _tbin(to), _hbin(rh)
@@ -105,23 +156,17 @@ class DefrostLearner:
             started = False
             if action and "defrost" in str(action).lower():
                 started = True
-            elif (heating and amb is not None and room_T is not None and self.heat_since is not None
-                  and ts - self.heat_since >= 600 and (to is None or to < 10.0)):
+            elif (hard and amb is not None and room_T is not None and self.hard_since is not None
+                  and ts - self.hard_since >= 600 and (to is None or to < 10.0)):
                 win = [b for b in self.buf if ts - b[0] <= 900 and b[1] is not None and b[2] is not None]
                 if len(win) >= 3:
                     amb_max = max(b[1] for b in win)
                     room_drop = max(b[2] for b in win) - room_T
-                    if amb <= amb_max - DROP_K and room_drop < 0.4:
+                    if amb <= amb_max - DROP_K and amb <= room_T - 1.0 and room_drop < 0.4:
                         started = True
                         self.pre_amb = amb_max
-            if started and (not self.last_ts or ts - self.last_ts > 1200):
+            if started and self._register(ts, to, rh):
                 self.active_since = ts
-                self.last_ts = ts
-                self.n_total += 1
-                self.recent.append(ts)
-                self.recent = self.recent[-50:]
-                if to is not None:
-                    self.events[_tbin(to)][_hbin(rh)] += 1.0
                 new = True
         else:
             ended = False
@@ -136,7 +181,7 @@ class DefrostLearner:
             if ended:
                 mins = (ts - self.active_since) / 60.0
                 # coarse cloud sensors report every ~30 min: only plausible durations teach
-                if 2.0 <= mins <= 15.0:
+                if 2.0 <= mins <= 15.0 and not self.pw_buf:
                     self.dur_min += 0.2 * (max(4.0, mins + 2.0) - self.dur_min)
                 self.active_since = None
                 self.pre_amb = None
@@ -144,7 +189,8 @@ class DefrostLearner:
 
     def active(self, ts: float) -> bool:
         """In a defrost or just after it (the room may dip; not a reason for the CV)."""
-        return self.active_since is not None or (self.last_ts > 0 and ts - self.last_ts < 900)
+        return (self.active_since is not None or self.dip_since is not None
+                or (self.last_ts > 0 and ts - self.last_ts < 900))
 
     # ------------------------------------------------------------ prediction
     def rate(self, to: float, rh: float | None) -> float:

@@ -803,8 +803,9 @@ class KlimaatManager:
         else:
             heating = r.get("sp") is not None and r.get("T") is not None and r["sp"] > r["T"] + 0.5
         amb = _f(attrs.get("current_temperature"))
+        pw_ok = pw if (r.get("pw") is not None or r.get("pw_q") in ("goed", "redelijk")) else None
         if room.defrost.observe(now_ts, heating, amb, r.get("T"), g.get("To"), g.get("RH"),
-                                str(act) if act not in BAD else None):
+                                str(act) if act not in BAD else None, r.get("sp"), pw_ok):
             to, rh = g.get("To"), g.get("RH")
             room.add_log("Ontdooicyclus buitenunit herkend"
                          + (f" (buiten {to:.1f} °C" if to is not None else "")

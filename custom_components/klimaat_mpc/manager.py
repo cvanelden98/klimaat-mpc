@@ -1264,8 +1264,12 @@ class KlimaatManager:
             "night_quiet": bool(room.airco) and _is_quiet(rs.get("night_fan") or "low"),
             "use_cop": bool(rs.get("use_cop")),
             # expected capacity lost to defrosting, from outdoor temperature + humidity
+            # (at full power, as when warming up; the capacity only matters there)
             "df_loss": ([room.defrost.loss(to, h) for to, h in zip(inputs["tout"], inputs["rh"])]
                         if room.airco else None),
+            # an airco that keeps the room at temperature ices up slower
+            "df_steady": (room.defrost.loss_ratio(inputs["tout"][0], inputs["rh"][0])
+                          if room.airco and inputs["tout"] else 0.45),
             "baseline": baseline,
         }
         room.planning = True

@@ -77,6 +77,26 @@ def main() -> None:
         amb = 19.7 if minute < 40 else 16.8
         hit = d9.observe(minute * 60.0, True, amb, 18.77, 2.5, 93, "heating", 22.5, None) or hit
     assert hit
+    # warming up at full power a defrost makes the room dip 0.7 K: still a defrost; the same dip
+    # while the airco just keeps the room at 20 (set point 21) is more likely a door -> not counted
+    def dip_case(sp, room0):
+        dd = DefrostLearner()
+        got = False
+        for minute in range(60):
+            room = room0 - (0.7 if minute >= 40 else 0.0)
+            amb = 22.5 if minute < 40 else 15.0
+            got = dd.observe(minute * 60.0, True, amb, room, 2.5, 93, "heating", sp, None) or got
+        return got
+    assert dip_case(23.0, 19.0) and not dip_case(21.0, 20.0)
+    # modulating ices up slower than full power (prior), and both are learned separately
+    dl = DefrostLearner()
+    print(f"0 °C/95%: vol vermogen {dl.rate(0, 95, 1.0):.2f}/u, rustig op temperatuur {dl.rate(0, 95, 0.0):.2f}/u")
+    assert dl.rate(0, 95, 0.0) < dl.rate(0, 95, 1.0) and 0 < dl.loss_ratio(0, 95) < 1
+    for h in range(20):  # steady at 20 °C (set point 21), humid around 0: hardly any defrost
+        for m in range(60):
+            dl.observe(500000 + h * 3600 + m * 60, True, 22.0, 20.0, 0.5, 95, "heating", 21.0, None)
+    assert dl.rate(0.5, 95, 0.0) < 0.5 and abs(dl.rate(0.5, 95, 1.0) - prior_rate(0.5, 95)) < 1e-9
+    assert abs(DefrostLearner(dl.to_dict()).rate(0.5, 95, 0.0) - dl.rate(0.5, 95, 0.0)) < 1e-3
     # hvac_action "defrosting" counts directly
     d3 = DefrostLearner()
     assert d3.observe(600.0, True, None, None, 1.0, 90, "defrosting")

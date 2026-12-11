@@ -17,8 +17,13 @@ between the indoor unit's sensor and the room easily differs 2-4 K by itself:
   before AND below the room temperature (while heating it normally reads warmer than the room),
   while the room sensor stays (almost) level.
 
-Learning: per outdoor temperature band (2 K) and relative humidity band, the number of defrosts
-per heating hour and the time lost per defrost. Until there are enough heating hours in a band a
+Load matters too: at full power (warming up) the outdoor coil runs much colder, ices up faster and
+every defrost costs more heat (the room dips clearly), while an airco that has been modulating at
+20 °C for a while ices up slowly and a defrost is hardly noticed. So everything is learned
+separately for "full power" (set point >= 2 K above the room) and "modulating".
+
+Learning: per outdoor temperature band (2 K), relative humidity band and load, the number of
+defrosts per heating hour and the time lost per defrost. Until there are enough heating hours in a band a
 physical prior is used. `loss(To, RH)` = fraction of the heating capacity lost to defrosting.
 """
 from __future__ import annotations
@@ -31,6 +36,8 @@ RH_EDGES = (75.0, 88.0)  # <75 dry, 75-88 humid, >=88 very humid
 DROP_K = 2.5
 HARD_GAP = 1.0  # set point this far above the room = the airco must really heat
 PW_RUN, PW_DIP = 0.5, 0.25  # kW
+FULL_GAP = 2.0  # set point this far above the room = full power (warming up)
+LO_PRIOR = 0.45  # modulating: fewer defrosts than at full power until learned
 PRIOR_W_H = 4.0  # pseudo heating hours of the prior per band
 DEF_MIN = 8.0  # minutes lost per defrost (stop + reheating the coil) until learned
 MAX_LOSS = 0.45
@@ -73,6 +80,15 @@ class DefrostLearner:
         for i, row in enumerate((d.get("events") or [])[:nt]):
             for j, v in enumerate(row[:3]):
                 self.events[i][j] = float(v)
+        # modulating airco (steady at its target): separate counters
+        self.hours_lo = [[0.0] * 3 for _ in range(nt)]
+        self.events_lo = [[0.0] * 3 for _ in range(nt)]
+        for i, row in enumerate((d.get("hours_lo") or [])[:nt]):
+            for j, v in enumerate(row[:3]):
+                self.hours_lo[i][j] = float(v)
+        for i, row in enumerate((d.get("events_lo") or [])[:nt]):
+            for j, v in enumerate(row[:3]):
+                self.events_lo[i][j] = float(v)
         self.dur_min = float(d.get("dur_min") or DEF_MIN)
         self.n_total = int(d.get("n_total") or 0)
         self.last_ts = float(d.get("last_ts") or 0.0)
@@ -85,15 +101,19 @@ class DefrostLearner:
         self.pw_buf: deque[tuple[float, float]] = deque(maxlen=30)
         self.dip_since: float | None = None
         self.hard_since: float | None = None
+        self.dip_full = True
+        self.full_now = True
 
     def to_dict(self) -> dict[str, Any]:
         return {"hours": [[round(v, 3) for v in r] for r in self.hours],
                 "events": [[round(v, 3) for v in r] for r in self.events],
+                "hours_lo": [[round(v, 3) for v in r] for r in self.hours_lo],
+                "events_lo": [[round(v, 3) for v in r] for r in self.events_lo],
                 "dur_min": round(self.dur_min, 2), "n_total": self.n_total, "last_ts": self.last_ts,
                 "recent": self.recent[-50:]}
 
     # ------------------------------------------------------------ detection
-    def _register(self, ts: float, to: float | None, rh: float | None) -> bool:
+    def _register(self, ts: float, to: float | None, rh: float | None, full: bool = True) -> bool:
         if self.last_ts and ts - self.last_ts <= 1200:
             return False
         self.last_ts = ts
@@ -101,7 +121,7 @@ class DefrostLearner:
         self.recent.append(ts)
         self.recent = self.recent[-50:]
         if to is not None:
-            self.events[_tbin(to)][_hbin(rh)] += 1.0
+            (self.events if full else self.events_lo)[_tbin(to)][_hbin(rh)] += 1.0
         return True
 
     def observe(self, ts: float, heating: bool, amb: float | None, room_T: float | None,
@@ -118,6 +138,16 @@ class DefrostLearner:
         self.buf.append((ts, amb, room_T, heating))
         # must the airco really heat? (set point well above the room)
         hard = heating and (sp is None or room_T is None or sp - room_T >= HARD_GAP)
+        full = heating and (sp is None or room_T is None or sp - room_T >= FULL_GAP)
+        self.full_now = full
+        # heating time per weather band and load (the denominator of the rate)
+        if heating and to is not None and dt_h > 0:
+            i, j = _tbin(to), _hbin(rh)
+            hrs, evs = (self.hours, self.events) if full else (self.hours_lo, self.events_lo)
+            hrs[i][j] += dt_h
+            if hrs[i][j] > 60.0:  # keep it current: halve old evidence
+                hrs[i][j] *= 0.5
+                evs[i][j] *= 0.5
         if hard:
             if self.hard_since is None:
                 self.hard_since = ts
@@ -134,23 +164,17 @@ class DefrostLearner:
                         and (to is None or to < 7.0) and len(before) >= 5
                         and sum(before) / len(before) > PW_RUN and pw < PW_DIP):
                     self.dip_since = ts
+                    self.dip_full = full
             elif pw > PW_RUN:
                 mins = (ts - self.dip_since) / 60.0
                 self.dip_since = None
                 if 2.0 <= mins <= 15.0:
                     self.dur_min += 0.25 * (mins + 2.0 - self.dur_min)  # + reheating the coil
-                    new_pw = self._register(ts - mins * 60.0, to, rh)
+                    new_pw = self._register(ts - mins * 60.0, to, rh, self.dip_full)
             elif ts - self.dip_since > 900:
                 self.dip_since = None  # too long: the airco stopped, not a defrost
         if new_pw:
             return True
-        # heating time per weather band (the denominator of the rate)
-        if heating and to is not None and dt_h > 0:
-            i, j = _tbin(to), _hbin(rh)
-            self.hours[i][j] += dt_h
-            if self.hours[i][j] > 60.0:  # keep it current: halve old evidence
-                self.hours[i][j] *= 0.5
-                self.events[i][j] *= 0.5
         new = False
         if self.active_since is None:
             started = False
@@ -162,10 +186,13 @@ class DefrostLearner:
                 if len(win) >= 3:
                     amb_max = max(b[1] for b in win)
                     room_drop = max(b[2] for b in win) - room_T
-                    if amb <= amb_max - DROP_K and amb <= room_T - 1.0 and room_drop < 0.4:
+                    # warming up at full power a defrost makes the room dip clearly; when the airco
+                    # just keeps the room at temperature it hardly shows (and a larger drop there is
+                    # more likely a door or window)
+                    if amb <= amb_max - DROP_K and amb <= room_T - 1.0 and room_drop < (1.2 if full and sp is not None else 0.4):
                         started = True
                         self.pre_amb = amb_max
-            if started and self._register(ts, to, rh):
+            if started and self._register(ts, to, rh, full):
                 self.active_since = ts
                 new = True
         else:
@@ -193,18 +220,27 @@ class DefrostLearner:
                 or (self.last_ts > 0 and ts - self.last_ts < 900))
 
     # ------------------------------------------------------------ prediction
-    def rate(self, to: float, rh: float | None) -> float:
+    def rate(self, to: float, rh: float | None, load: float = 1.0) -> float:
+        """Defrosts per heating hour; load 1 = full power (warming up), 0 = modulating."""
         i, j = _tbin(to), _hbin(rh)
         pr = prior_rate(to, rh)
-        h = self.hours[i][j]
-        return (self.events[i][j] + pr * PRIOR_W_H) / (h + PRIOR_W_H)
+        hi = (self.events[i][j] + pr * PRIOR_W_H) / (self.hours[i][j] + PRIOR_W_H)
+        # modulating: the learned ratio where both are known, else the prior ratio
+        lo = (self.events_lo[i][j] + pr * LO_PRIOR * PRIOR_W_H) / (self.hours_lo[i][j] + PRIOR_W_H)
+        load = max(0.0, min(1.0, load))
+        return lo + (hi - lo) * load
 
-    def loss(self, to: float, rh: float | None) -> float:
-        """Fraction of the heating output lost to defrosting at this weather."""
-        return min(MAX_LOSS, self.rate(to, rh) * self.dur_min / 60.0)
+    def loss(self, to: float, rh: float | None, load: float = 1.0) -> float:
+        """Fraction of the heating output lost to defrosting at this weather and load."""
+        return min(MAX_LOSS, self.rate(to, rh, load) * self.dur_min / 60.0)
+
+    def loss_ratio(self, to: float, rh: float | None) -> float:
+        """Loss when modulating relative to full power (for the cost of a steady airco)."""
+        hi = self.loss(to, rh, 1.0)
+        return 1.0 if hi <= 0 else max(0.0, min(1.0, self.loss(to, rh, 0.0) / hi))
 
     def learned_bands(self) -> int:
-        return sum(1 for r in self.hours for h in r if h >= 3.0)
+        return sum(1 for r in self.hours + self.hours_lo for h in r if h >= 3.0)
 
     def summary(self, ts: float, to: float | None, rh: float | None) -> dict[str, Any]:
         day = [x for x in self.recent if ts - x < 86400]
@@ -214,5 +250,6 @@ class DefrostLearner:
                                "last": self.last_ts or None, "active": self.active_since is not None}
         if to is not None:
             out["rate_now"] = round(self.rate(to, rh), 2)
+            out["rate_steady"] = round(self.rate(to, rh, 0.0), 2)
             out["loss_now"] = round(self.loss(to, rh), 3)
         return out

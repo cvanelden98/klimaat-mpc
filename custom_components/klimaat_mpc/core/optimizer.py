@@ -287,8 +287,10 @@ class _Planner:
                 else:
                     elec = th / (cop_heat(to) if act > 0 else cop_cool(to)) * es
                 if act > 0 and dfl:
-                    # defrosting: the compressor runs while no heat reaches the room
-                    elec /= max(0.5, 1.0 - dfl[k])
+                    # defrosting: the compressor runs while no heat reaches the room. At full power
+                    # (warming up) it ices up faster than when it just keeps the room at temperature
+                    f = 1.0 if sim["sat"][k] else p.get("df_steady", 0.45)
+                    elec /= max(0.5, 1.0 - dfl[k] * f)
                 sp = surplus[k]
                 grid = elec - sp if elec > sp else 0.0
                 selfc = elec - grid

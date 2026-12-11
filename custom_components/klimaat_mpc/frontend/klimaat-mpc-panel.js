@@ -403,6 +403,7 @@ class KlimaatMpcPanel extends HTMLElement {
     const all = series.flatMap((s) => s.pts.map((q) => q[0]));
     const c = { series, t0: all.length ? Math.min(...all) : now - 3600, t1: all.length ? Math.max(...all) : now, height: 200, ticks: 4 };
     c.bounds = { min: c.t0, max: c.t1 };
+    c.bar = true;
     const zv = this._fcView["fc-" + k];
     if (zv) { c.t0 = zv.t0; c.t1 = zv.t1; }
     this._fcCharts["fc-" + k] = c;
@@ -548,7 +549,7 @@ class KlimaatMpcPanel extends HTMLElement {
     html += `<div class="card navbar">
       <button class="navb" data-act="nav" data-dir="1" ${canBack ? "" : "disabled"}>◀ Eerder</button>
       <div class="navlbl"><b>${label}</b>
-        <small>${first == null ? "Nog geen geschiedenis opgeslagen." : `Geschiedenis vanaf ${fmtD(first)} (max. 7 dagen) · sleep over een stuk om in te zoomen, tik voor de waarden (blijft staan), dubbelklik = terug`}</small></div>
+        <small>${first == null ? "Nog geen geschiedenis opgeslagen." : `Geschiedenis vanaf ${fmtD(first)} (max. 7 dagen) · computer: sleep over een stuk = inzoomen, muis erboven = waarden, dubbelklik = terug · telefoon: knijpen = zoomen, tik = waarden (blijven staan), dubbeltik = terug`}</small></div>
       ${this._view ? `<button class="navb" data-act="nav" data-dir="zl">◀</button><button class="navb" data-act="nav" data-dir="zr">▶</button><button class="navb" data-act="nav" data-dir="now">Zoom terug</button>`
         : this._offset ? `<button class="navb" data-act="nav" data-dir="-1">Later ▶</button><button class="navb" data-act="nav" data-dir="now">Nu</button>` : `<button class="navb" disabled>Later ▶</button>`}
     </div>`;
@@ -634,10 +635,10 @@ class KlimaatMpcPanel extends HTMLElement {
     return {
       win: { start: t0, end },
       bounds,
-      temp: { series: keep(temp), t0, t1 },
-      out: { series: keep(out), t0, t1, height: 110, ticks: 3 },
-      energy: { series: keep(energy), t0, t1 },
-      hum: hum ? { series: hum, t0, t1 } : null,
+      temp: { series: keep(temp), t0, t1, bounds, bar: true },
+      out: { series: keep(out), t0, t1, bounds, height: 110, ticks: 3 },
+      energy: { series: keep(energy), t0, t1, bounds },
+      hum: hum ? { series: hum, t0, t1, bounds } : null,
     };
   }
 
@@ -646,7 +647,10 @@ class KlimaatMpcPanel extends HTMLElement {
     return `<div class="legend">${vis.map((s) => `<span><i style="background:${s.band ? s.color : "transparent"};border-top:2px ${s.dash ? "dashed" : "solid"} ${s.band ? "transparent" : s.color}"></i>${esc(s.name)}${s.axis === "right" ? " (rechter as)" : ""}</span>`).join("")}</div>`;
   }
 
-  // every chart: drag a selection = zoom in, click/tap = pin the values, double click = zoom out
+  // Every chart works like the energy dashboard's power profile. Mouse: drag a stretch = zoom in,
+  // hover = values, double click = zoom out. Touch: pinch = zoom, one finger = pan, tap = values
+  // (they stay until you tap somewhere else), double tap = zoom out. Scrollbar under the chart:
+  // drag the window to pan, the handles to zoom, ↺ = zoom out.
   _bindCharts() {
     this.shadowRoot.querySelectorAll("[data-chart]").forEach((el) => {
       const key = el.dataset.chart;
@@ -656,30 +660,61 @@ class KlimaatMpcPanel extends HTMLElement {
       c.onDrag = (n) => { this._drag = Math.max(0, this._drag + n); };
       if (fc) {
         c.pin = this._fcPin[key] ?? null;
-        c.onView = (a, b) => { this._fcView[key] = clampView(a, b, c.bounds); this._render(); };
+        c.onView = (a, b, final) => {
+          const v = clampView(a, b, c.bounds);
+          this._fcView[key] = v;
+          c.t0 = v.t0; c.t1 = v.t1;
+          drawChart(el, c);
+          if (final) this._renderSoon();
+        };
         c.onReset = () => { delete this._fcView[key]; this._render(); };
         c.onPin = (t) => { this._fcPin[key] = t; c.pin = t; drawChart(el, c); };
       } else {
         c.pin = this._pin;
-        c.onView = (a, b) => this._setView(a, b);
+        c.onView = (a, b, final) => this._setView(a, b, final);
         c.onReset = () => { this._view = null; this._render(); };
-        c.onPin = (t) => {
-          // one moment for all analysis charts: compare temperature, airco and price at a glance
-          this._pin = t;
-          this.shadowRoot.querySelectorAll("[data-chart]").forEach((e2) => {
-            const c2 = this._charts[e2.dataset.chart];
-            if (c2 && !e2.dataset.chart.startsWith("fc-")) { c2.pin = t; drawChart(e2, c2); }
-          });
-        };
+        c.onPin = (t) => this._pinAll(t);
       }
+      drawChart(el, c);
+    });
+    if (!this._outsideTap) {
+      // a tap outside the charts hides pinned values
+      this._outsideTap = true;
+      this.shadowRoot.addEventListener("pointerdown", (ev) => {
+        if (ev.composedPath().some((n) => n.classList && n.classList.contains("chart"))) return;
+        if (this._pin == null && !Object.values(this._fcPin).some((v) => v != null)) return;
+        this._fcPin = {};
+        this._pinAll(null);
+      });
+    }
+  }
+
+  // one moment for all analysis charts: compare temperature, airco and price at a glance
+  _pinAll(t) {
+    this._pin = t;
+    this.shadowRoot.querySelectorAll("[data-chart]").forEach((el) => {
+      const key = el.dataset.chart;
+      const c = key.startsWith("fc-") ? this._fcCharts?.[key] : this._charts[key];
+      if (!c) return;
+      c.pin = key.startsWith("fc-") ? (this._fcPin[key] ?? null) : t;
       drawChart(el, c);
     });
   }
 
-  // shared zoom of all analysis charts; clamped to the stored history .. end of forecast
-  _setView(t0, t1) {
+  _renderSoon() {
+    clearTimeout(this._viewTimer);
+    this._viewTimer = setTimeout(() => { if (!this._drag) this._render(); }, 350);
+  }
+
+  // shared zoom of all analysis charts (clamped to the stored history .. end of the forecast);
+  // while dragging/pinching only the charts are redrawn, the page once it is done
+  _setView(t0, t1, final = true) {
     this._view = clampView(t0, t1, this._charts.bounds);
-    this._render();
+    this.shadowRoot.querySelectorAll("[data-chart]").forEach((el) => {
+      const c = this._charts[el.dataset.chart];
+      if (c && !el.dataset.chart.startsWith("fc-")) { c.t0 = this._view.t0; c.t1 = this._view.t1; drawChart(el, c); }
+    });
+    if (final) this._renderSoon();
   }
 
   // ------------------------------------------------------------------ settings
@@ -814,8 +849,9 @@ class KlimaatMpcPanel extends HTMLElement {
       ${card("📈", "Grafieken lezen", `<ul><li><b>Oranje lijn</b>: gemeten kamertemperatuur; <b>oranje stippel</b>: verwachting met het plan.</li>
         <li><b>Paarse stippel</b>: verwachting als je niets verandert.</li><li><b>Groen vlak</b>: gewenste bandbreedte; <b>blauwe trap</b>: airco-stand.</li>
         <li>Grijs gearceerd = toekomst. Beweeg over de grafiek voor exacte waarden.</li>
-        <li><b>Inzoomen</b>: sleep over het stuk dat je wilt zien (alle grafieken zoomen mee). Met ◀ ▶ schuif je, <i>Zoom terug</i> of dubbelklik gaat terug.</li>
-        <li><b>Waarden vastzetten</b>: klik of tik op een moment; de waarden blijven staan (in alle grafieken op hetzelfde moment). Nogmaals op dezelfde plek = weg.</li></ul>`)}
+        <li><b>Computer</b>: sleep over het stuk dat je wilt zien om in te zoomen (alle grafieken zoomen mee), houd de muis boven de grafiek voor de waarden, dubbelklik = terug.</li>
+        <li><b>Telefoon</b>: knijp om te zoomen, veeg met één vinger opzij om te schuiven, tik voor de waarden (ze blijven staan tot je ergens anders tikt), dubbeltik = terug.</li>
+        <li><b>Schuifbalk</b> onder de grafiek: sleep het venster om te schuiven, de randjes om de periode langer of korter te maken, ↺ = terug.</li></ul>`)}
       </div>`;
   }
 }
@@ -887,6 +923,32 @@ function drawChart(el, c) {
   }
   svg += `</svg>`;
   svg += `<line class="pinline" x1="0" x2="0" y1="${pad.t}" y2="${H - pad.b}" style="display:none"/><line class="hover" x1="0" x2="0" y1="${pad.t}" y2="${H - pad.b}" style="display:none"/><rect class="capture" x="${pad.l}" y="${pad.t}" width="${W - pad.l - pad.r}" height="${H - pad.t - pad.b}" fill="transparent"/></svg><div class="tip" style="display:none"></div><div class="selbox" style="display:none"></div>`;
+  // scrollbar like the energy dashboard: whole period, the visible window with two handles, ↺
+  el._zb = null;
+  if (c.bar && c.bounds && c.bounds.max > c.bounds.min) {
+    const bw = W - pad.l - pad.r, b = c.bounds, bs = b.max - b.min;
+    const zx = (t) => Math.max(0, Math.min(bw, ((t - b.min) / bs) * bw));
+    const a = zx(t0), z = zx(t1);
+    // faint outline of the first line series (where the data is)
+    const ser = c.series.find((x) => !x.band && x.pts.length > 1);
+    let shade = "";
+    if (ser) {
+      let lo = Infinity, hi = -Infinity;
+      for (const q of ser.pts) if (q[1] != null) { lo = Math.min(lo, q[1]); hi = Math.max(hi, q[1]); }
+      if (hi > lo) {
+        const step = Math.max(1, Math.floor(ser.pts.length / 300));
+        const d = ser.pts.filter((q, i) => q[1] != null && i % step === 0).map((q, i) => `${i ? "L" : "M"}${zx(q[0]).toFixed(1)},${(22 - ((q[1] - lo) / (hi - lo)) * 18).toFixed(1)}`).join("");
+        shade = `<path d="${d}" fill="none" stroke="currentColor" stroke-width="1" opacity=".35"/>`;
+      }
+    }
+    const full = z - a >= bw - 1;
+    svg += `<div class="zbar" style="margin-left:${pad.l}px;width:${bw}px">
+      <button class="zreset" title="Zoom terug" ${full ? "disabled" : ""}>↺</button>
+      <svg class="zshade" width="${bw}" height="26">${shade}</svg>
+      <div class="zwin" style="left:${a}px;width:${Math.max(6, z - a)}px"><span class="zh l"></span><span class="zh r"></span></div>
+    </div>`;
+    el._zb = { bw, min: b.min, max: b.max };
+  }
   el.innerHTML = svg;
   const hl = el.querySelector(".hover"), pl = el.querySelector(".pinline"), tip = el.querySelector(".tip");
   const nearest = (pts, t) => {
@@ -897,7 +959,7 @@ function drawChart(el, c) {
   const showTip = (t, pinned) => {
     const cx = X(t);
     const rows = c.series.filter((s) => !s.band).map((s) => { const p = nearest(s.pts, t); return p && p[1] != null ? `<div><i style="background:${s.color}"></i>${esc(s.name)}: <b>${(+p[1]).toFixed(s.unit === "€/kWh" ? 3 : s.unit === "%" ? 0 : 2)}</b> ${s.unit || ""}</div>` : ""; }).join("");
-    tip.innerHTML = `<div class="muted">${dayhhmm(t)}${pinned ? ` <span class="pinx">· tik nogmaals om te sluiten</span>` : ""}</div>${rows}`;
+    tip.innerHTML = `<div class="muted">${dayhhmm(t)}</div>${rows}`;
     tip.classList.toggle("pinned", !!pinned);
     tip.style.display = "";
     const tw = tip.offsetWidth || 200;
@@ -919,6 +981,7 @@ function drawChart(el, c) {
     showTip(t, false);
   };
   el._unhover = () => { hl.style.display = "none"; showPin(); };
+  el._tSpan = (dx) => (dx / (W - pad.l - pad.r)) * (t1 - t0);
 }
 
 function clampView(t0, t1, b) {
@@ -930,70 +993,160 @@ function clampView(t0, t1, b) {
   return { t0: a, t1: a + span };
 }
 
-// Like the energy dashboard: drag over a stretch = zoom into it; click/tap = pin the values at that
-// moment (again on the same spot = unpin); mouse hover shows the values; double click = zoom out.
-// No wheel zoom (the page scrolls normally). Bound once per chart element (it survives redraws).
+// Gestures, bound once per chart element (it survives redraws: the chart is redrawn while panning).
+// Mouse: drag = select a stretch -> zoom in, hover = values, double click = zoom out.
+// Touch: one finger = pan, two = pinch zoom, tap = values (stay until a tap elsewhere), double tap = zoom out.
+// Scrollbar: drag the window = pan, a handle = zoom, ↺ = zoom out.
 function bindChartGestures(el) {
   if (el._gestures) return;
   el._gestures = true;
-  let down = null; // {id, x, y, sel}
-  const box = () => el.querySelector(".selbox");
+  const ptrs = new Map(); // pointerId -> {x, y, type}
+  let g = null; // current gesture
+  let lastTap = null;
   const plot = () => {
     const r = el.querySelector("svg").getBoundingClientRect();
-    const l = r.left + el._pad.l, w = el._W - el._pad.l - el._pad.r;
-    return { r, l, w };
+    return { r, l: r.left + el._pad.l, w: el._W - el._pad.l - el._pad.r };
   };
   const clampX = (x) => { const p = plot(); return Math.min(p.l + p.w, Math.max(p.l, x)); };
+  const view = (a, b, final) => el._c && el._c.onView && el._c.onView(a, b, final);
+  const startDrag = () => { if (!g.dragging) { g.dragging = true; el._c.onDrag && el._c.onDrag(1); } };
+  const endDrag = () => { if (g && g.dragging) { g.dragging = false; el._c.onDrag && el._c.onDrag(-1); } };
+
   el.addEventListener("pointerdown", (ev) => {
-    if (!el._c || down || (ev.pointerType === "mouse" && ev.button !== 0)) return;
-    const p = plot();
-    if (ev.clientX < p.l || ev.clientX > p.l + p.w) return;
-    down = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, sel: false };
+    const c = el._c;
+    if (!c || (ev.pointerType === "mouse" && ev.button !== 0)) return;
+    const zr = ev.target.closest && ev.target.closest(".zreset");
+    if (zr) { ev.preventDefault(); if (!zr.disabled) c.onReset && c.onReset(); return; }
+    ptrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY, type: ev.pointerType });
     try { el.setPointerCapture(ev.pointerId); } catch (err) { /* ignore */ }
-  });
-  el.addEventListener("pointermove", (ev) => {
-    if (!el._c) return;
-    if (!down) { if (ev.pointerType === "mouse") el._hover && el._hover(ev.clientX); return; }
-    if (ev.pointerId !== down.id) return;
-    const dx = ev.clientX - down.x;
-    if (!down.sel && Math.abs(dx) > 8) {
-      down.sel = true;
-      el.classList.add("selecting");
-      el._c.onDrag && el._c.onDrag(1);
-    }
-    if (down.sel) {
-      const p = plot(), b = box();
-      const a = clampX(down.x) - p.r.left, z = clampX(ev.clientX) - p.r.left;
-      b.style.left = `${Math.min(a, z)}px`; b.style.width = `${Math.abs(z - a)}px`;
-      b.style.top = `${el._pad.t}px`; b.style.height = `${p.r.height - el._pad.t - el._pad.b}px`;
-      b.style.display = "";
-    }
-  });
-  const end = (ev, cancel) => {
-    if (!down || ev.pointerId !== down.id) return;
-    const d = down;
-    down = null;
-    if (d.sel) {
-      el.classList.remove("selecting");
-      box().style.display = "none";
-      el._c.onDrag && el._c.onDrag(-1);
-      if (!cancel && el._c.onView) {
-        const a = el._tAt(clampX(d.x)), b = el._tAt(clampX(ev.clientX));
-        if (Math.abs(b - a) > 60) el._c.onView(Math.min(a, b), Math.max(a, b));
+    const zb = ev.target.closest && ev.target.closest(".zbar");
+    if (zb && el._zb) {
+      const part = ev.target.classList.contains("zh") ? (ev.target.classList.contains("l") ? "l" : "r")
+        : ev.target.closest(".zwin") ? "win" : "track";
+      g = { kind: "bar", part, x0: ev.clientX, t0: c.t0, t1: c.t1, id: ev.pointerId };
+      if (part === "track") {
+        // click beside the window: centre it there
+        const zr2 = zb.getBoundingClientRect();
+        const t = el._zb.min + ((ev.clientX - zr2.left) / el._zb.bw) * (el._zb.max - el._zb.min);
+        const sp = c.t1 - c.t0;
+        view(t - sp / 2, t + sp / 2, false);
+        g.t0 = el._c.t0; g.t1 = el._c.t1; g.part = "win";
       }
+      startDrag();
       return;
     }
-    if (cancel || !el._c.onPin) return;
-    // click / tap: pin here; on (almost) the same spot again: unpin
-    const t = el._tAt(ev.clientX);
+    const p = plot();
+    if (ev.clientX < p.l || ev.clientX > p.l + p.w) return;
+    if (ptrs.size === 2 && ev.pointerType !== "mouse") {
+      // second finger: pinch
+      const [a, b] = [...ptrs.values()];
+      g = { kind: "pinch", t0: c.t0, t1: c.t1, a0: a.x, b0: b.x, dragging: g && g.dragging };
+      if (!g.dragging) startDrag();
+      return;
+    }
+    if (ptrs.size > 1) return;
+    g = { kind: ev.pointerType === "mouse" ? "select" : "touch", id: ev.pointerId, x0: ev.clientX, y0: ev.clientY,
+      ts: Date.now(), t0: c.t0, t1: c.t1, moved: false };
+  });
+
+  el.addEventListener("pointermove", (ev) => {
     const c = el._c;
-    const near = c.pin != null && Math.abs(c.pin - t) < (c.t1 - c.t0) * 0.02;
-    c.onPin(near ? null : t);
+    if (!c) return;
+    if (!ptrs.has(ev.pointerId)) {
+      if (ev.pointerType === "mouse" && !g) el._hover && el._hover(ev.clientX);
+      return;
+    }
+    ptrs.get(ev.pointerId).x = ev.clientX;
+    if (!g) return;
+    if (g.kind === "bar" && el._zb) {
+      const dt = ((ev.clientX - g.x0) / el._zb.bw) * (el._zb.max - el._zb.min);
+      if (g.part === "win") view(g.t0 + dt, g.t1 + dt, false);
+      else if (g.part === "l") view(Math.min(g.t0 + dt, g.t1 - 1800), g.t1, false);
+      else view(g.t0, Math.max(g.t1 + dt, g.t0 + 1800), false);
+      return;
+    }
+    if (g.kind === "pinch") {
+      const [a, b] = [...ptrs.values()];
+      const p = plot();
+      const d0 = Math.abs(g.b0 - g.a0), d1 = Math.abs(b.x - a.x);
+      if (d0 < 20 || d1 < 20) return;
+      // the moments under both fingers stay under the fingers
+      const span = g.t1 - g.t0;
+      const ta = g.t0 + ((g.a0 - p.l) / p.w) * span, tb = g.t0 + ((g.b0 - p.l) / p.w) * span;
+      const sp = (tb - ta) / ((b.x - a.x) || 1);
+      const nt0 = ta - (a.x - p.l) * sp;
+      if (sp > 0) view(nt0, nt0 + p.w * sp, false);
+      return;
+    }
+    const dx = ev.clientX - g.x0, dy = ev.clientY - (g.y0 || 0);
+    if (!g.moved && Math.hypot(dx, dy) > 8) {
+      g.moved = true;
+      if (g.kind === "select") { el.classList.add("selecting"); startDrag(); }
+      else if (Math.abs(dx) > Math.abs(dy)) { g.kind = "pan"; startDrag(); el.classList.add("selecting"); }
+    }
+    if (!g.moved) return;
+    if (g.kind === "select") {
+      const p = plot(), bx = el.querySelector(".selbox");
+      const a = clampX(g.x0) - p.r.left, z = clampX(ev.clientX) - p.r.left;
+      bx.style.left = `${Math.min(a, z)}px`; bx.style.width = `${Math.abs(z - a)}px`;
+      bx.style.top = `${el._pad.t}px`; bx.style.height = `${p.r.height - el._pad.t - el._pad.b}px`;
+      bx.style.display = "";
+    } else if (g.kind === "pan") {
+      const dt = el._tSpan ? (dx / plot().w) * (g.t1 - g.t0) : 0;
+      view(g.t0 - dt, g.t1 - dt, false);
+    }
+  });
+
+  const end = (ev, cancel) => {
+    if (!ptrs.has(ev.pointerId)) return;
+    ptrs.delete(ev.pointerId);
+    const c = el._c;
+    if (!g || !c) { if (!ptrs.size) g = null; return; }
+    if (g.kind === "pinch") {
+      if (ptrs.size) {
+        // one finger left: continue as a pan from here
+        const [rest] = [...ptrs.values()];
+        g = { kind: "pan", x0: rest.x, y0: 0, t0: c.t0, t1: c.t1, moved: true, dragging: true };
+        return;
+      }
+      endDrag(); el.classList.remove("selecting"); view(c.t0, c.t1, true); g = null;
+      return;
+    }
+    if (ptrs.size) return;
+    const cur = g;
+    g = null;
+    el.classList.remove("selecting");
+    if (cur.kind === "bar" || cur.kind === "pan") { const was = cur.dragging; if (was) { cur.dragging = false; c.onDrag && c.onDrag(-1); } view(c.t0, c.t1, true); return; }
+    if (cur.kind === "select") {
+      el.querySelector(".selbox").style.display = "none";
+      if (cur.moved) {
+        c.onDrag && c.onDrag(-1);
+        if (!cancel) {
+          const a = el._tAt(clampX(cur.x0)), b = el._tAt(clampX(ev.clientX));
+          if (Math.abs(b - a) > 60) view(Math.min(a, b), Math.max(a, b), true);
+        }
+      }
+      return; // a mouse click does nothing (hover shows the values)
+    }
+    if (cur.kind === "touch" && !cur.moved && !cancel) {
+      const now = Date.now();
+      if (lastTap && now - lastTap.ts < 320 && Math.abs(ev.clientX - lastTap.x) < 30) {
+        lastTap = null;
+        c.onPin && c.onPin(null);
+        c.onReset && c.onReset();
+        return;
+      }
+      lastTap = { ts: now, x: ev.clientX };
+      c.onPin && c.onPin(el._tAt(ev.clientX)); // stays until a tap elsewhere
+    }
   };
   el.addEventListener("pointerup", (ev) => end(ev, false));
   el.addEventListener("pointercancel", (ev) => end(ev, true));
-  el.addEventListener("pointerleave", (ev) => { if (!down && ev.pointerType === "mouse" && el._unhover) el._unhover(); });
-  el.addEventListener("dblclick", () => el._c && el._c.onReset && el._c.onReset());
+  el.addEventListener("pointerleave", (ev) => { if (ev.pointerType === "mouse" && !g && el._unhover) el._unhover(); });
+  el.addEventListener("dblclick", (ev) => {
+    if (ev.target.closest && ev.target.closest(".zbar")) return;
+    el._c && el._c.onReset && el._c.onReset();
+  });
 }
 
 function niceStep(raw) {
@@ -1243,6 +1396,13 @@ details:not(.acc) summary { cursor:pointer; font-weight:600; }
 /* charts */
 .chart { position:relative; width:100%; min-height:200px; overflow:hidden; overflow-anchor:none; touch-action: pan-y; user-select:none; -webkit-user-select:none; cursor: crosshair; }
 .chart.selecting .tip, .chart.selecting .hover { display:none !important; }
+.zbar { position:relative; height:26px; margin-top:4px; margin-bottom:4px; border-radius:8px; background: var(--soft); color: var(--secondary-text-color); touch-action:none; cursor:pointer; }
+.zbar .zshade { position:absolute; left:0; top:0; pointer-events:none; }
+.zbar .zwin { position:absolute; top:0; bottom:0; background: color-mix(in srgb, var(--acc) 22%, transparent); border:1px solid color-mix(in srgb, var(--acc) 60%, transparent); border-radius:8px; cursor:grab; }
+.zbar .zh { position:absolute; top:3px; bottom:3px; width:8px; border-radius:4px; background: var(--card); border:1px solid color-mix(in srgb, var(--acc) 70%, transparent); cursor:ew-resize; }
+.zbar .zh.l { left:-5px; } .zbar .zh.r { right:-5px; }
+.zbar .zreset { position:absolute; left:-34px; top:0; width:26px; height:26px; border:0; border-radius:50%; background:transparent; color: var(--secondary-text-color); font-size:17px; cursor:pointer; padding:0; }
+.zbar .zreset:disabled { opacity:.3; cursor:default; }
 .chart .selbox { position:absolute; background: color-mix(in srgb, var(--acc) 18%, transparent); border-left:1px solid var(--acc); border-right:1px solid var(--acc); pointer-events:none; }
 .chart .pinline { stroke: var(--acc); stroke-width:1.5; }
 .tip.pinned { border-color: color-mix(in srgb, var(--acc) 60%, var(--line)); }

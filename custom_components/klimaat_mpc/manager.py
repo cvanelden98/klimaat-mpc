@@ -1385,6 +1385,9 @@ class KlimaatManager:
             lk_state = ev_state
         if ev_state != lk_state and not paused:
             seg = next((s for s in room.plan.get("segments", []) if s["key"] == ev["key"]), None)
+            # same segment, only the plan detail changed (boost replanned, e.g. after a restart):
+            # a warm-up that was running keeps running until its normal end
+            prev_warm = bool(lk and lk.get("key") == ev["key"] and lk.get("warm"))
             room.locked = {
                 "key": ev["key"], "kind": ev["kind"], "teff": ev.get("base", ev["teff"]), "mode": ev["mode"],
                 "boost": ev.get("boost") or 0.0, "boost_end": ev.get("boost_end"),
@@ -1409,7 +1412,7 @@ class KlimaatManager:
             send_sp = sp
             wt = self._warm_target(room, room.locked)
             if (active and not floor and wt is not None and r["T"] is not None and room.airco
-                    and r["T"] <= wt - WARM_START):
+                    and (r["T"] <= wt - WARM_START or (prev_warm and r["T"] < wt - WARM_END))):
                 # day segment / pre-heat while the room is still well below the day temperature:
                 # warm up on a high setting first (the planned one is a steady-state setting)
                 send_sp = self._warm_sp(room, room.locked)

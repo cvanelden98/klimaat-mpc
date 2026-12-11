@@ -13,7 +13,7 @@ between the indoor unit's sensor and the room easily differs 2-4 K by itself:
 * the power (P1 estimate, every few seconds) collapses from > 0.5 kW to < 0.25 kW for 2-15 minutes
   and comes back, while the room is still far below the set point (the compressor would not stop
   there by itself). This also gives the duration of a defrost;
-* the airco's own sensor (updates only every ~30 min) falls >= 3 K below its own value of just
+* the airco's own sensor (updates only every ~30 min) falls >= 2.5 K below its own value of just
   before AND below the room temperature (while heating it normally reads warmer than the room),
   while the room sensor stays (almost) level.
 
@@ -28,7 +28,7 @@ from typing import Any
 
 T_LO, T_HI, T_STEP = -14.0, 10.0, 2.0
 RH_EDGES = (75.0, 88.0)  # <75 dry, 75-88 humid, >=88 very humid
-DROP_K = 3.0
+DROP_K = 2.5
 HARD_GAP = 1.0  # set point this far above the room = the airco must really heat
 PW_RUN, PW_DIP = 0.5, 0.25  # kW
 PRIOR_W_H = 4.0  # pseudo heating hours of the prior per band

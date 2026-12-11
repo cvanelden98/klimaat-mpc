@@ -70,6 +70,13 @@ def main() -> None:
     for minute in range(120):
         pw = 1.2 if minute < 30 else 0.05
         assert not d8.observe(minute * 60.0, True, 22.0, 19.0, 0.5, 95, "heating", 23.0, pw)
+    # real case 11 Dec 09:20: airco at 22.5 (room 18.8), its sensor 19.7 -> 16.8: a defrost
+    d9 = DefrostLearner()
+    hit = False
+    for minute in range(60):
+        amb = 19.7 if minute < 40 else 16.8
+        hit = d9.observe(minute * 60.0, True, amb, 18.77, 2.5, 93, "heating", 22.5, None) or hit
+    assert hit
     # hvac_action "defrosting" counts directly
     d3 = DefrostLearner()
     assert d3.observe(600.0, True, None, None, 1.0, 90, "defrosting")

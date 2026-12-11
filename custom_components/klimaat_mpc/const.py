@@ -87,6 +87,8 @@ DEFAULT_ROOM = {
     "cv_strategy": "assist",
     "cv_primary_below": -10.0,
     "cv_assist_delay": 30,
+    # CV assists only when the airco alone would need longer than this to reach the target
+    "cv_max_eta": 120,
     "cv_off_temp": 15.0,
     "preheat_max": 180,
     "coast_max": 60,

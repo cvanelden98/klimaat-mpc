@@ -58,6 +58,7 @@ from .core.aircopower import AircoPowerEstimator
 from .core.steady import SteadyMemory, build_ladder, ladder_index, room_trend, steady_decide
 from .core.optimizer import optimise
 from .core.presence import ArrivalLearner
+from .core.defrost import DefrostLearner
 from .core.price import normalise, parse_prices, price_at
 from .core.pv import PVForecaster
 from .core.schedule import build_segments, parse_time, adapt_cooling
@@ -161,6 +162,9 @@ class Room:
         self.fan_policy_last: tuple | None = None
         self.fan_policy_ts = 0.0  # why Constant draaien has not started (shown in HA/panel)
         self.steady_mem = SteadyMemory()  # which steady setting held the room, in which weather
+        self.defrost = DefrostLearner()  # defrost cycles of the outdoor unit (detected + predicted)
+        self.cv_last_on = 0.0  # last moment the CV was heating (radiators keep giving heat after)
+        self.cv_eta = None  # expected minutes to the target at the current rise (CV assist)
         self.synced = False  # airco compared with the restored lock after a (re)start
         self.fan_until = 0.0  # fan speed changed via HomeKit: back to auto after the override time
         self.last_emergency = 0.0
@@ -353,6 +357,8 @@ class Room:
             "samples": list(self.samples),
             "steady": self.steady,
             "steady_mem": self.steady_mem.to_list(),
+            "defrost": self.defrost.to_dict(),
+            "cv_last_on": self.cv_last_on,
         }
 
     def load_state(self, d: dict[str, Any] | None) -> None:
@@ -368,6 +374,8 @@ class Room:
         self.samples = deque(d.get("samples") or [], maxlen=self.samples.maxlen)
         self.steady = dict(d.get("steady") or {})
         self.steady_mem = SteadyMemory(d.get("steady_mem"))
+        self.defrost = DefrostLearner(d.get("defrost"))
+        self.cv_last_on = float(d.get("cv_last_on") or 0.0)
 
 
 class KlimaatManager:
@@ -753,6 +761,10 @@ class KlimaatManager:
         for aid, room in self.rooms.items():
             r = reads[aid]
             room.now = r
+            if r.get("cv"):
+                room.cv_last_on = now_ts
+            if room.airco and r.get("available"):
+                self._observe_defrost(room, r, g, now_ts)
             if do_sample:
                 self._sample_room(room, r, g, now, bucket)
             if not room.controllable:
@@ -777,6 +789,27 @@ class KlimaatManager:
                        + f" · {active} kamer(s)")
         if now_ts - self.last_save_state > 600:
             await self.async_save()
+
+    def _observe_defrost(self, room: Room, r: dict[str, Any], g: dict[str, Any], now_ts: float) -> None:
+        attrs = r.get("attrs") or {}
+        act = attrs.get("hvac_action")
+        pw = r.get("pw") if r.get("pw") is not None else r.get("pw_est")
+        if r.get("mode") != "heat":
+            heating = False
+        elif r.get("act") is not None:
+            heating = r["act"] == "heating"
+        elif pw is not None and r.get("pw_q") in ("goed", "redelijk", "grof", "uit"):
+            heating = pw > 0.25
+        else:
+            heating = r.get("sp") is not None and r.get("T") is not None and r["sp"] > r["T"] + 0.5
+        amb = _f(attrs.get("current_temperature"))
+        if room.defrost.observe(now_ts, heating, amb, r.get("T"), g.get("To"), g.get("RH"),
+                                str(act) if act not in BAD else None):
+            to, rh = g.get("To"), g.get("RH")
+            room.add_log("Ontdooicyclus buitenunit herkend"
+                         + (f" (buiten {to:.1f} °C" if to is not None else "")
+                         + (f", {rh:.0f}% luchtvochtigheid)" if rh is not None else (")" if to is not None else "")),
+                         False, "info")
 
     # ---------------------------------------------------------------- airco power from P1
     _BUSY_STATES = {"on", "run", "running", "active", "busy", "washing", "drying", "rinsing", "heating",
@@ -861,6 +894,8 @@ class KlimaatManager:
             if cloud is None:
                 cloud = CONDITION_CLOUDS.get(w.state)
         g["cloud"] = cloud
+        # outdoor relative humidity: how fast ice forms on the airco's outdoor unit
+        g["RH"] = _f(w.attributes.get("humidity")) if w is not None else None
         lat, lon = self.hass.config.latitude, self.hass.config.longitude
         ghi, g3 = irradiance(lat, lon, now, cloud)
         g["ghi"] = ghi
@@ -1038,7 +1073,7 @@ class KlimaatManager:
         t0 = now.timestamp()
         lat, lon = self.hass.config.latitude, self.hass.config.longitude
         To_now = g["To"] if g["To"] is not None else 10.0
-        tout, g3, ghi_l, pv_l, price, base = [], [], [], [], [], []
+        tout, g3, ghi_l, pv_l, price, base, rh = [], [], [], [], [], [], []
         fixed = float(self.settings["fixed_price"])
         cur_price = g["price"]
         for k in range(HORIZON):
@@ -1050,6 +1085,8 @@ class KlimaatManager:
                 fc0 = self.forecast_at(t0, "T", To_now)
                 fT = fT + (To_now - (fc0 if fc0 is not None else To_now)) * (1 - k / 12)
             tout.append(fT if fT is not None else To_now)
+            h = g.get("RH") if k == 0 else self.forecast_at(ts, "H", g.get("RH"))
+            rh.append(h)
             cloud = self.forecast_at(ts, "cloud", g["cloud"] if g["cloud"] is not None else 50)
             if k == 0 and g["cloud"] is not None:
                 cloud = g["cloud"]
@@ -1062,7 +1099,8 @@ class KlimaatManager:
                 price.append(price_at(self.prices, when, cur_price if k == 0 else fixed))
             else:
                 price.append(cur_price)
-        return {"t0": t0, "tout": tout, "g3": g3, "ghi": ghi_l, "pv": pv_l, "price": price, "base": base}
+        return {"t0": t0, "tout": tout, "g3": g3, "ghi": ghi_l, "pv": pv_l, "price": price, "base": base,
+                "rh": rh}
 
     def base_load_at(self, hour: int) -> float:
         """Household load without the airco for an hour of the day (for the PV surplus).
@@ -1122,6 +1160,8 @@ class KlimaatManager:
             "act": r["act"], "cv": r["cv"], "pw": r["pw"], "win": r["win"],
             "st": 1 if room.steady.get("active") or (room.locked or {}).get("warm") else 0,
             "fq": 1 if room.airco and _is_quiet((r.get("attrs") or {}).get("fan_mode")) else 0,
+            "df": 1 if room.airco and room.defrost.active(t) else 0,
+            "cvr": 1 if not r["cv"] and room.cv_last_on and t - room.cv_last_on < 2700 else 0,
         }
         prev = room.samples[-1] if room.samples else None
         room.samples.append(s)
@@ -1222,6 +1262,9 @@ class KlimaatManager:
             "params": params, "init_state": init_state, "init_cv": bool(r["cv"]),
             "night_quiet": bool(room.airco) and _is_quiet(rs.get("night_fan") or "low"),
             "use_cop": bool(rs.get("use_cop")),
+            # expected capacity lost to defrosting, from outdoor temperature + humidity
+            "df_loss": ([room.defrost.loss(to, h) for to, h in zip(inputs["tout"], inputs["rh"])]
+                        if room.airco else None),
             "baseline": baseline,
         }
         room.planning = True
@@ -1970,22 +2013,32 @@ class KlimaatManager:
         elif not room.airco or plan_now.get("cv_primary"):
             want = T < target - 0.2 if not room.cv_on else T < target + 0.2
         else:
-            heating_hard = r["act"] == "heating" or (r["act"] is None and (r.get("pw") or 0) > 0.3)
-            slope = 0.0
-            sm = list(room.samples)[-7:]
-            if len(sm) >= 4:
-                dt_h = (sm[-1]["t"] - sm[0]["t"]) / 3600
-                slope = (sm[-1]["T"] - sm[0]["T"]) / dt_h if dt_h > 0 else 0.0
-            struggling = heating_hard and T < target - 0.5 and slope <= 0.1
-            if struggling:
+            # The airco is the main heater. The CV only helps when the room would take too long to
+            # reach the target with the airco alone (also when defrost cycles keep eating the heat),
+            # never because of the short dip of a single defrost.
+            pw = r.get("pw") if r.get("pw") is not None else r.get("pw_est")
+            heating_hard = (r["act"] == "heating" or (r["act"] is None and (pw or 0) > 0.3)
+                            or (r["act"] is None and pw is None and r.get("mode") == "heat"
+                                and (r.get("sp") or 0) >= T + 2.0))
+            # rise over the last hour (defrosts included: that is what the airco really achieves)
+            sm = [x for x in list(room.samples)[-13:] if x.get("T") is not None]
+            slope = _slope_kh([x["t"] for x in sm], [x["T"] for x in sm]) if len(sm) >= 6 else None
+            gap = target - T
+            eta = None if slope is None else (0.0 if gap <= 0 else (gap / slope * 60.0 if slope > 0.05 else float("inf")))
+            room.cv_eta = None if eta is None else (round(eta) if eta != float("inf") else -1)
+            max_eta = float(rs.get("cv_max_eta") or 120)
+            defrosting = room.defrost.active(now_ts)
+            struggling = heating_hard and gap > 0.5 and eta is not None and eta > max_eta
+            if struggling and not defrosting:
                 if room.cv_assist_since is None:
                     room.cv_assist_since = now_ts
-            elif not room.cv_on:
-                room.cv_assist_since = None
+            elif not struggling and not room.cv_on:
+                room.cv_assist_since = None  # (during a defrost the clock just keeps running)
             delay_ok = room.cv_assist_since is not None and \
                 now_ts - room.cv_assist_since >= 60 * float(rs["cv_assist_delay"])
             if room.cv_on:
-                want = T < target - 0.1 and mode != "cool"
+                # the CV brings it close, the airco does the last part itself
+                want = T < target - 0.3 and mode != "cool"
                 if not want:
                     room.cv_assist_since = None
             else:
@@ -1993,7 +2046,13 @@ class KlimaatManager:
         if want == room.cv_on:
             return
         room.cv_on = want
-        reason = "CV aan (bijspringen: airco haalt het niet)" if want else "CV uit"
+        if want:
+            eta = room.cv_eta
+            reason = ("CV aan (bijspringen: kamer stijgt niet)" if eta == -1 else
+                      f"CV aan (bijspringen: airco alleen zou nog ±{eta} min nodig hebben)") if eta is not None \
+                else "CV aan (bijspringen: airco haalt het niet)"
+        else:
+            reason = "CV uit (airco doet de rest)" if room.airco else "CV uit"
         if plan_now.get("cv_primary") and want:
             reason = "CV aan (CV primair: buiten te koud voor airco)"
         if not room.airco and want:
@@ -2195,6 +2254,21 @@ class KlimaatManager:
                                     f". Standaardformule: {cop_heat(0):.1f} bij 0 °C, {cop_heat(7):.1f} bij 7 °C. "
                                     "Absoluut ±25% onzeker (warmte via het nominale vermogen), onderling goed "
                                     f"vergelijkbaar. Vanaf 6× per band betrouwbaar; {use}."})
+            ds = room.defrost.summary(time.time(), self.global_now.get("To"), self.global_now.get("RH"))
+            ex = []
+            for to, rh in ((0, 95), (-3, 65), (3, 85), (-8, 80)):
+                ex.append(f"{to} °C/{rh}%: {room.defrost.rate(to, rh):.1f}/u (−{room.defrost.loss(to, rh) * 100:.0f}%)")
+            out.append({"title": "Ontdooien buitenunit",
+                        "text": (f"Laatste 24 uur {ds['last_24h']}× herkend (totaal {ds['total']}), "
+                                 f"±{ds['minutes_per_defrost']:.0f} min verlies per keer. "
+                                 + (f"Nu (buiten {self.global_now.get('To'):.1f} °C, "
+                                    f"{self.global_now.get('RH') or 0:.0f}%): verwacht {ds['rate_now']:.1f}× per uur, "
+                                    f"−{ds['loss_now'] * 100:.0f}% warmte. " if ds.get("rate_now") is not None else "")
+                                 + "Verwachting per uur stoken (minder warmte): " + "; ".join(ex) + ". "
+                                 + f"Geleerd voor {ds['learned_bands']} weersklassen, de rest is een natuurkundige "
+                                   "schatting: vochtige lucht rond 0 °C geeft meer ijs dan droge vrieskou. "
+                                   "Het plan, de capaciteit en de COP rekenen hiermee; leermomenten met ontdooien "
+                                   "of nawarmte van de CV tellen niet mee voor de airco-capaciteit.")})
             bp = m.balance_point(float(room.settings["day_temp"]))
             if bp is None:
                 out.append({"title": "CV-advies",

@@ -255,6 +255,7 @@ class _Planner:
         sim = simulate(
             p["params"], p["T0"], p["tout"], p["g3"], teff, modes, cvm, cvt,
             dt=self.dt, init_state=p.get("init_state", "idle"), init_cv=p.get("init_cv", False),
+            df_loss=p.get("df_loss"),
         )
         prm = p["params"]
         c_eff = prm["c_eff"]
@@ -263,6 +264,7 @@ class _Planner:
         price = p["price"]
         surplus = p["surplus"]
         feed = p["feed_in"]
+        dfl = p.get("df_loss")
         gas_f = c_eff * self.dt / (GAS_KWH_PER_M3 * max(0.3, p["cv_eff"])) * p["gas_price"]
         energy = 0.0
         gas = 0.0
@@ -284,6 +286,9 @@ class _Planner:
                     elec = th / lc  # learned from measured power: no extra scale
                 else:
                     elec = th / (cop_heat(to) if act > 0 else cop_cool(to)) * es
+                if act > 0 and dfl:
+                    # defrosting: the compressor runs while no heat reaches the room
+                    elec /= max(0.5, 1.0 - dfl[k])
                 sp = surplus[k]
                 grid = elec - sp if elec > sp else 0.0
                 selfc = elec - grid
@@ -536,7 +541,7 @@ def optimise(prob: dict[str, Any]) -> dict[str, Any]:
         prob["params"], prob["T0"], tout, prob["g3"],
         [bteff] * prob["n"], [bmode if bteff is not None else "off"] * prob["n"],
         [0] * prob["n"], [None] * prob["n"], dt=pl.dt,
-        init_state=prob.get("init_state", "idle"),
+        init_state=prob.get("init_state", "idle"), df_loss=prob.get("df_loss"),
     )
     return {
         "ok": True,

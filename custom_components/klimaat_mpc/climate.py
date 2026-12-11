@@ -9,6 +9,7 @@ the switch "Override" (switch.klimaat_<kamer>_override) cancels it.
 """
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from homeassistant.components.climate import (
@@ -209,6 +210,9 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
             "bovengrens": r.high_now(),
             "handmatige_pauze_tot": r.manual_until or None,
             "cv_aan": r.cv_on,
+            "cv_verwachte_opwarmtijd_min": r.cv_eta if r.cv_eta is None or r.cv_eta >= 0 else "stijgt niet",
+            "ontdooien": r.defrost.summary(time.time(), (r.mgr.global_now or {}).get("To"),
+                                           (r.mgr.global_now or {}).get("RH")) if r.airco else None,
             "constant_draaien": (f"heat {r.steady['sp']:.1f} °C, ventilator {r.steady.get('fan')}"
                                  + (f"; kamer {r.steady['dev']:+.2f} K, verwacht {r.steady['exp']:+.2f} K"
                                     if r.steady.get("dev") is not None else "")

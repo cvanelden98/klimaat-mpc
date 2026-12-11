@@ -101,7 +101,13 @@ def learn_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: fl
     heat = sum(a[0] for a in acts) / n
     cool = sum(a[1] for a in acts) / n
     cv = sum(1.0 if s.get("cv") else 0.0 for s in win) / n
+    # radiators keep giving off heat for a while after the CV stopped: not "airco only" yet
+    cv_tail = any(s.get("cvr") for s in win)
+    # a defrost in the window: the airco gave less than it can (learned separately, see defrost.py)
+    df = any(s.get("df") for s in win)
     info.update({"slope": slope, "heat": heat, "cool": cool})
+    if df:
+        info["skip_capacity"] = "ontdooien"
 
     # An inverter that holds the setpoint compensates exactly the losses, which makes the
     # passive physics unidentifiable.  Learn the passive model only from free-floating windows
@@ -115,7 +121,7 @@ def learn_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: fl
         known_passive = all(a[2] for a in acts_p) and sum(a[0] + a[1] for a in acts_p) == 0
         if known_passive:
             info["idle_by"] = "offset"
-    if known_passive and abs(slope) < 8 and heat + cool < 0.02 and cv == 0:
+    if known_passive and abs(slope) < 8 and heat + cool < 0.02 and cv == 0 and not cv_tail:
         err = model.learn_passive(slope, Tm, To, g, 0.0, 0.0, 0.0)
         info["learned"].append("passief")
         info["passive_err"] = err
@@ -130,13 +136,16 @@ def learn_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: fl
             regime = "heat" if Tm < sp + 0.5 else "cool"
         teff = model.offset.achieved(sp, To, regime, bool(last.get("fq")))
         err = teff - Tm
-        if heat >= 0.95 and err > 1.0 and cv == 0:
+        # three situations: airco only -> airco capacity; CV only -> CV; both -> the CV part on
+        # top of what the airco model explains. Mixed / just-after-CV windows teach nothing.
+        airco_only = cv == 0 and not cv_tail
+        if heat >= 0.95 and err > 1.0 and airco_only and not df:
             model.learn_capacity("heat", slope, Tm, To, g)
             info["learned"].append("capaciteit-warm")
         elif cool >= 0.95 and err < -1.0:
             model.learn_capacity("cool", slope, Tm, To, g)
             info["learned"].append("capaciteit-koel")
-        elif (heat >= 0.9 or cool >= 0.9) and cv == 0:
+        elif (heat >= 0.9 or cool >= 0.9) and airco_only and not df:
             model.learn_tau(err, slope)
         if cv >= 0.9:
             rate = 0.0
@@ -144,7 +153,7 @@ def learn_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: fl
                 passive = model.passive_rate(Tm, To, g)
                 rate = max(0.0, min(model.capacity("heat", To), err / model.tau.value - passive))
             model.learn_cv(slope, Tm, To, g, rate)
-            info["learned"].append("cv")
+            info["learned"].append("cv" if heat <= 0.5 else "cv+airco")
         # deadbands at activity transitions
         prev, cur = win[-2], win[-1]
         if prev.get("act") == "idle" and cur.get("act") == "heating":
@@ -157,17 +166,24 @@ def learn_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: fl
                 model.db_cool.update(d)
         # electric power scale
         pw = last.get("pw")
-        if pw is not None and (heat > 0.9 or cool > 0.9):
+        if pw is not None and (heat > 0.9 or cool > 0.9) and airco_only and not df:
             rate = abs(slope - model.passive_rate(Tm, To, g))
             th = rate * model.c_eff()
             cop = cop_heat(To) if heat > cool else cop_cool(To)
             model.learn_elec(pw, th / cop)
+
+    # CV alone (airco off or idle): everything above the passive behaviour is the CV
+    if cv >= 0.9 and not any(x.startswith("cv") for x in info["learned"]) and not df \
+            and (mode in (None, "off") or (known and heat < 0.05)):
+        model.learn_cv(slope, Tm, To, g, 0.0)
+        info["learned"].append("cv")
 
     # COP (heating): heat the airco delivered (room slope minus passive cooling) vs measured power,
     # per fan class. Learned and shown always; the planner uses it only when the option is on.
     pws = [s.get("pw") for s in win]
     fq = [bool(s.get("fq")) for s in win]
     if (all(p is not None for p in pws) and all(s.get("mode") == "heat" for s in win) and cv == 0
+            and not cv_tail and not df
             and not any(s.get("win") for s in win) and all(x == fq[0] for x in fq)):
         pm = sum(pws) / n
         th = (slope - model.passive_rate(Tm, To, g)) * model.c_eff()
@@ -190,8 +206,8 @@ def offset_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: f
     mode = win[-1].get("mode")
     if sp is None or mode in (None, "off"):
         return None
-    if any(s.get("sp") != sp or s.get("mode") != mode or s.get("cv") or s.get("win") or s.get("st")
-           for s in win):
+    if any(s.get("sp") != sp or s.get("mode") != mode or s.get("cv") or s.get("cvr") or s.get("df")
+           or s.get("win") or s.get("st") for s in win):
         # "st": Constant draaien (high setpoint, fixed fan) says nothing about the normal offset
         return None
     # slope over the whole 90 min: an airco that cycles on/off makes the room swing ±0.4 K

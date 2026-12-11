@@ -1,0 +1,172 @@
+"""Defrost cycles of the airco's outdoor unit: detect, learn and predict.
+
+Ice forms on the outdoor coil when it is below 0 °C (roughly the outdoor temperature minus
+6-8 K while heating) and the outdoor air carries enough moisture. A humid day around 0 °C
+therefore needs far more defrosts than a dry day at -3 °C. During a defrost the unit stops
+heating (it even takes some heat from the room) and afterwards it reheats its coil, so the
+effective heat output and the COP drop.
+
+Detection (any of):
+* the airco reports hvac_action "defrosting";
+* the airco's own sensor (indoor unit) suddenly drops >= 2 K within 15 minutes while it has
+  been heating for at least 10 minutes and the room sensor stays (almost) level.
+
+Learning: per outdoor temperature band (2 K) and relative humidity band, the number of defrosts
+per heating hour and the time lost per defrost. Until there are enough heating hours in a band a
+physical prior is used. `loss(To, RH)` = fraction of the heating capacity lost to defrosting.
+"""
+from __future__ import annotations
+
+from collections import deque
+from typing import Any
+
+T_LO, T_HI, T_STEP = -14.0, 10.0, 2.0
+RH_EDGES = (75.0, 88.0)  # <75 dry, 75-88 humid, >=88 very humid
+DROP_K = 2.0
+PRIOR_W_H = 4.0  # pseudo heating hours of the prior per band
+DEF_MIN = 8.0  # minutes lost per defrost (stop + reheating the coil) until learned
+MAX_LOSS = 0.45
+
+
+def _tbin(to: float) -> int:
+    n = int((T_HI - T_LO) / T_STEP)
+    return max(0, min(n - 1, int((to - T_LO) // T_STEP)))
+
+
+def _hbin(rh: float | None) -> int:
+    if rh is None:
+        return 1
+    return 0 if rh < RH_EDGES[0] else (1 if rh < RH_EDGES[1] else 2)
+
+
+def prior_rate(to: float, rh: float | None) -> float:
+    """Defrosts per heating hour without measurements (physics-based guess)."""
+    if to >= 7.0:
+        return 0.0
+    h = 0.6 if rh is None else max(0.0, min(1.0, (rh - 55.0) / 35.0))
+    if to >= 2.0:
+        t = (7.0 - to) / 5.0
+    elif to >= -4.0:
+        t = 1.0
+    else:  # colder air holds less water: less ice per hour
+        t = max(0.45, 1.0 - (-4.0 - to) * 0.07)
+    return 1.3 * h * t
+
+
+class DefrostLearner:
+    def __init__(self, data: dict[str, Any] | None = None) -> None:
+        d = data or {}
+        nt = int((T_HI - T_LO) / T_STEP)
+        self.hours = [[0.0] * 3 for _ in range(nt)]
+        self.events = [[0.0] * 3 for _ in range(nt)]
+        for i, row in enumerate((d.get("hours") or [])[:nt]):
+            for j, v in enumerate(row[:3]):
+                self.hours[i][j] = float(v)
+        for i, row in enumerate((d.get("events") or [])[:nt]):
+            for j, v in enumerate(row[:3]):
+                self.events[i][j] = float(v)
+        self.dur_min = float(d.get("dur_min") or DEF_MIN)
+        self.n_total = int(d.get("n_total") or 0)
+        self.last_ts = float(d.get("last_ts") or 0.0)
+        self.recent: list[float] = [float(x) for x in (d.get("recent") or [])][-50:]
+        self.buf: deque[tuple[float, float | None, float | None, bool]] = deque(maxlen=40)
+        self.active_since: float | None = None
+        self.pre_amb: float | None = None
+        self.heat_since: float | None = None
+        self.last_tick: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"hours": [[round(v, 3) for v in r] for r in self.hours],
+                "events": [[round(v, 3) for v in r] for r in self.events],
+                "dur_min": round(self.dur_min, 2), "n_total": self.n_total, "last_ts": self.last_ts,
+                "recent": self.recent[-50:]}
+
+    # ------------------------------------------------------------ detection
+    def observe(self, ts: float, heating: bool, amb: float | None, room_T: float | None,
+                to: float | None, rh: float | None, action: str | None = None) -> bool:
+        """Call every minute. Returns True when a new defrost was detected."""
+        dt_h = 0.0 if self.last_tick is None else max(0.0, min(5.0, (ts - self.last_tick) / 60.0)) / 60.0
+        self.last_tick = ts
+        if heating:
+            if self.heat_since is None:
+                self.heat_since = ts
+        else:
+            self.heat_since = None
+        self.buf.append((ts, amb, room_T, heating))
+        # heating time per weather band (the denominator of the rate)
+        if heating and to is not None and dt_h > 0:
+            i, j = _tbin(to), _hbin(rh)
+            self.hours[i][j] += dt_h
+            if self.hours[i][j] > 60.0:  # keep it current: halve old evidence
+                self.hours[i][j] *= 0.5
+                self.events[i][j] *= 0.5
+        new = False
+        if self.active_since is None:
+            started = False
+            if action and "defrost" in str(action).lower():
+                started = True
+            elif (heating and amb is not None and room_T is not None and self.heat_since is not None
+                  and ts - self.heat_since >= 600 and (to is None or to < 10.0)):
+                win = [b for b in self.buf if ts - b[0] <= 900 and b[1] is not None and b[2] is not None]
+                if len(win) >= 3:
+                    amb_max = max(b[1] for b in win)
+                    room_drop = max(b[2] for b in win) - room_T
+                    if amb <= amb_max - DROP_K and room_drop < 0.4:
+                        started = True
+                        self.pre_amb = amb_max
+            if started and (not self.last_ts or ts - self.last_ts > 1200):
+                self.active_since = ts
+                self.last_ts = ts
+                self.n_total += 1
+                self.recent.append(ts)
+                self.recent = self.recent[-50:]
+                if to is not None:
+                    self.events[_tbin(to)][_hbin(rh)] += 1.0
+                new = True
+        else:
+            ended = False
+            if action and "defrost" in str(action).lower():
+                ended = False
+            elif self.pre_amb is not None and amb is not None and amb >= self.pre_amb - 0.7:
+                ended = True
+            elif self.pre_amb is None and not (action and "defrost" in str(action).lower()):
+                ended = True
+            if ts - self.active_since > 1800:
+                ended = True
+            if ended:
+                mins = (ts - self.active_since) / 60.0
+                # coarse cloud sensors report every ~30 min: only plausible durations teach
+                if 2.0 <= mins <= 15.0:
+                    self.dur_min += 0.2 * (max(4.0, mins + 2.0) - self.dur_min)
+                self.active_since = None
+                self.pre_amb = None
+        return new
+
+    def active(self, ts: float) -> bool:
+        """In a defrost or just after it (the room may dip; not a reason for the CV)."""
+        return self.active_since is not None or (self.last_ts > 0 and ts - self.last_ts < 900)
+
+    # ------------------------------------------------------------ prediction
+    def rate(self, to: float, rh: float | None) -> float:
+        i, j = _tbin(to), _hbin(rh)
+        pr = prior_rate(to, rh)
+        h = self.hours[i][j]
+        return (self.events[i][j] + pr * PRIOR_W_H) / (h + PRIOR_W_H)
+
+    def loss(self, to: float, rh: float | None) -> float:
+        """Fraction of the heating output lost to defrosting at this weather."""
+        return min(MAX_LOSS, self.rate(to, rh) * self.dur_min / 60.0)
+
+    def learned_bands(self) -> int:
+        return sum(1 for r in self.hours for h in r if h >= 3.0)
+
+    def summary(self, ts: float, to: float | None, rh: float | None) -> dict[str, Any]:
+        day = [x for x in self.recent if ts - x < 86400]
+        out: dict[str, Any] = {"last_24h": len(day), "total": self.n_total,
+                               "minutes_per_defrost": round(self.dur_min, 1),
+                               "learned_bands": self.learned_bands(),
+                               "last": self.last_ts or None, "active": self.active_since is not None}
+        if to is not None:
+            out["rate_now"] = round(self.rate(to, rh), 2)
+            out["loss_now"] = round(self.loss(to, rh), 3)
+        return out

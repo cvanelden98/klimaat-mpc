@@ -765,7 +765,8 @@ class KlimaatMpcPanel extends HTMLElement {
           html += `<h4>CV</h4>
         ${r.airco ? row("CV-strategie", selx("cv_strategy", rs.cv_strategy, CV_LABEL, r.area_id)) : ""}
         ${r.airco ? row("CV primair onder", num("room", "cv_primary_below", rs.cv_primary_below, { unit: C }, r.area_id), "Buitentemperatuur (alleen bij strategie 'primair')") : ""}
-        ${r.airco ? row("CV springt bij na", num("room", "cv_assist_delay", rs.cv_assist_delay, { step: 5, unit: "min" }, r.area_id), "Airco op vol vermogen zonder dat het warmer wordt") : ""}
+        ${r.airco ? row("CV helpt als het langer duurt dan", num("room", "cv_max_eta", rs.cv_max_eta ?? 120, { step: 15, min: 30, unit: "min" }, r.area_id), "De airco is de hoofdverwarming. De CV springt alleen bij als de kamer met de airco alleen (ontdooicycli meegerekend) langer dan dit nodig heeft om op temperatuur te komen. Eén ontdooicyclus is nooit een reden.") : ""}
+        ${r.airco ? row("…en dat al minstens", num("room", "cv_assist_delay", rs.cv_assist_delay, { step: 5, unit: "min" }, r.area_id), "Zo lang moet het al zo zijn voordat de CV aangaat. De CV stopt 0,3 °C onder het doel; de airco doet de rest.") : ""}
         ${row("CV-thermostaat in rust", num("room", "cv_off_temp", rs.cv_off_temp, { unit: C }, r.area_id), "Stand van de CV-thermostaat als de CV niet nodig is")}`;
         }
         html += `<div class="rt foot"><span></span><button class="link danger" data-act="reset" data-room="${r.area_id}">Geleerd model wissen</button></div>`;

@@ -190,12 +190,14 @@ def simulate(
     dt: float = 0.25,
     init_state: str = "idle",
     init_cv: bool = False,
+    df_loss: Sequence[float] | None = None,
 ) -> dict[str, list[float]]:
     """Simulate the room.
 
     teff:   temperature the airco drives the room to (None = airco off)
     modes:  'auto' | 'heat' | 'cool' | 'off'
     cv_mode: 0 = no CV, 1 = assist when airco saturates, 2 = CV primary
+    df_loss: per step the fraction of the heating capacity lost to defrosting (humid, ~0 °C)
     Returns T (start of each step), airco rate (K/h, +heat/-cool), cv rate (K/h), sat flags.
     """
     a, sE, sS, sW, c0 = p["a"], p["sE"], p["sS"], p["sW"], p["c0"]
@@ -220,6 +222,8 @@ def simulate(
         te = teff[k]
         act = 0.0
         qh = qh0 + qh1 * (to - 7.0)
+        if df_loss is not None:
+            qh *= 1.0 - df_loss[k]
         if qh < 0.1:
             qh = 0.1
         sat = 0.0

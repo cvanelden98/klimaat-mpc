@@ -1,0 +1,80 @@
+"""Defrost: detection from the airco's own sensor, learning per weather band, prediction with
+humidity, and its effect on the plan (capacity / electricity / CV).
+
+Run from the repo root:  python tests/test_defrost.py
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / "custom_components" / "klimaat_mpc"))
+
+from core.defrost import DefrostLearner, prior_rate  # noqa: E402
+from core.thermal import RoomModel, simulate  # noqa: E402
+
+
+def main() -> None:
+    # --- prior: humid around 0 °C is worse than dry frost
+    wet0, dry3 = prior_rate(0.0, 95), prior_rate(-3.0, 60)
+    print(f"prior: 0 °C/95% {wet0:.2f}/u, -3 °C/60% {dry3:.2f}/u, 10 °C {prior_rate(10, 95):.2f}/u")
+    assert wet0 > 3 * dry3 and prior_rate(10.0, 95) == 0.0
+
+    # --- detection: airco sensor drops 3 K while the room stays level, after 20 min heating
+    d = DefrostLearner()
+    t = 0.0
+    events = 0
+    for minute in range(240):
+        t = minute * 60.0
+        amb = 23.0
+        ph = minute % 50
+        if 30 <= ph < 36:
+            amb = 19.5 + (ph - 30) * 0.4  # sudden drop, slowly back up
+        room = 19.8 + 0.001 * minute
+        if d.observe(t, True, amb, room, 0.5, 94):
+            events += 1
+    print(f"herkend: {events} ontdooicycli in 4 uur (verwacht 4-5), duur ±{d.dur_min:.1f} min")
+    assert 4 <= events <= 5
+
+    # not while the room itself cools down (door open) and not at the start of heating
+    d2 = DefrostLearner()
+    for minute in range(60):
+        heating = minute >= 25
+        amb = 22.0 if minute < 30 else 18.0
+        room = 20.0 - (0.0 if minute < 30 else 0.8)
+        assert not d2.observe(minute * 60.0, heating, amb, room, 0.5, 94)
+    # hvac_action "defrosting" counts directly
+    d3 = DefrostLearner()
+    assert d3.observe(600.0, True, None, None, 1.0, 90, "defrosting")
+
+    # --- learning moves the band away from the prior
+    before = d.rate(0.5, 94)
+    for h in range(30):  # 30 humid heating hours with 2 defrosts each
+        for m in range(60):
+            ts = 100000 + h * 3600 + m * 60
+            d.observe(ts, True, 23.0, 20.0, 0.5, 94, "defrosting" if m in (5, 6, 35, 36) else None)
+    after = d.rate(0.5, 94)
+    print(f"geleerd 0,5 °C/94%: {before:.2f} → {after:.2f}/u; droog -3 °C blijft {d.rate(-3, 60):.2f}/u")
+    assert after > before and abs(after - 2.0) < 0.6
+    assert d.rate(-3, 60) == prior_rate(-3, 60)
+    assert 0 < d.loss(0.5, 94) <= 0.45
+    d4 = DefrostLearner(d.to_dict())
+    assert abs(d4.rate(0.5, 94) - after) < 1e-6
+
+    # --- plan: same weather, humid vs dry: less heat reaches the room
+    p = RoomModel().params()
+    n = 16
+    tout, g3 = [0.5] * n, [(0, 0, 0)] * n
+    teff, modes = [22.0] * n, ["heat"] * n
+    dry = simulate(p, 17.5, tout, g3, teff, modes, [0] * n, [None] * n)
+    wet = simulate(p, 17.5, tout, g3, teff, modes, [0] * n, [None] * n, df_loss=[d.loss(0.5, 94)] * n)
+    print(f"opwarmen 4 uur bij 0,5 °C: droog → {dry['T_end']:.2f}, vochtig (ontdooien) → {wet['T_end']:.2f}")
+    assert wet["T_end"] < dry["T_end"]
+    # with the CV allowed to assist, the humid day gets help when the airco saturates
+    cvw = simulate(p, 17.5, tout, g3, teff, modes, [1] * n, [20.0] * n, df_loss=[0.45] * n)
+    print(f"met CV-hulp (veel ontdooien): {cvw['T_end']:.2f}, CV actief {sum(1 for v in cvw['cv'] if v) / 4:.1f} uur")
+    print("DEFROST OK")
+
+
+if __name__ == "__main__":
+    main()

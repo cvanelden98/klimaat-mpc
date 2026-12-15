@@ -97,6 +97,22 @@ def main() -> None:
             dl.observe(500000 + h * 3600 + m * 60, True, 22.0, 20.0, 0.5, 95, "heating", 21.0, None)
     assert dl.rate(0.5, 95, 0.0) < 0.5 and abs(dl.rate(0.5, 95, 1.0) - prior_rate(0.5, 95)) < 1e-9
     assert abs(DefrostLearner(dl.to_dict()).rate(0.5, 95, 0.0) - dl.rate(0.5, 95, 0.0)) < 1e-3
+    # real cases 11 Dec 08:35 and 12 Dec 17:25: airco flat out (23 vs room 19.8, 1.2 kW, compressor
+    # keeps running), room falls 0.7 K in 25 min, indoor humidity rises a little -> defrost/icing
+    def fall_case(hum_step, pw_fall=0.9):
+        dd = DefrostLearner()
+        got = []
+        for minute in range(90):
+            room = 19.8 if minute < 50 else 19.8 - (minute - 50) * 0.028
+            hum = 51.0 + (minute - 50) * hum_step if minute >= 50 else 51.0
+            pw = 1.3 if minute < 50 else pw_fall
+            if dd.observe(minute * 60.0, True, 19.8, room, 3.5, 88, "heating", 23.0, pw, hum):
+                got.append(minute)
+        return got
+    a, b, c = fall_case(0.05), fall_case(-0.06), fall_case(0.05, pw_fall=0.1)
+    print(f"kamer zakt bij vol vermogen: herkend op minuut {a}; met dalende luchtvochtigheid (raam) {b}")
+    assert a and not b
+    assert all(m < 50 or m > 55 for m in c)  # compressor stopped: left to the power rule
     # hvac_action "defrosting" counts directly
     d3 = DefrostLearner()
     assert d3.observe(600.0, True, None, None, 1.0, 90, "defrosting")

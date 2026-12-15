@@ -211,6 +211,9 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
             "handmatige_pauze_tot": r.manual_until or None,
             "cv_aan": r.cv_on,
             "cv_verwachte_opwarmtijd_min": r.cv_eta if r.cv_eta is None or r.cv_eta >= 0 else "stijgt niet",
+            # the last decisions of the MPC, so they can be looked back on in the HA history
+            "logboek": [time.strftime("%d-%m %H:%M ", time.localtime(e["ts"])) + ("✓ " if e.get("applied") else "")
+                        + str(e["text"])[:160] for e in r.log[-8:]][::-1],
             "ontdooien": r.defrost.summary(time.time(), (r.mgr.global_now or {}).get("To"),
                                            (r.mgr.global_now or {}).get("RH")) if r.airco else None,
             "constant_draaien": (f"heat {r.steady['sp']:.1f} °C, ventilator {r.steady.get('fan')}"

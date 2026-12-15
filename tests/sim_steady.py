@@ -124,6 +124,7 @@ async def main():
     tot = len(hass.calls)
     print(f"totaal airco-commando's: {tot}")
     await handover_full_budget()
+    await warm_cloud_lag()
 
 async def handover_full_budget():
     """10-12: warm-up done (room 20.0, still rising ~1.5 K/h) while the 24 h change budget is full:
@@ -147,4 +148,26 @@ async def handover_full_budget():
     assert not await mgr._steady(room, r, t, True, room.locked, False)
     assert "maximum" in (room.steady_wait or ""), room.steady_wait
     print("OVERDRACHT OK")
+async def warm_cloud_lag():
+    """15 Dec 07:50: airco switched on for the warm-up (23 °C), the cloud still reports "off" for
+    3 minutes: the warm-up must not be forgotten. And 12 Dec 17:25: just after the warm-up the room
+    dips (defrost) before Constant draaien could take over: keep warming instead of giving up."""
+    global t
+    t += 86400
+    room.steady = {}; room.changes[:] = []
+    room.locked = lk = {"key": "occ:lag", "kind": "occupied", "mode": "heat", "sp": 18.0, "warm": True, "warm_sp": 23.0}
+    for k in range(4):
+        r = {"T": 17.6, "available": True, "mode": "off" if k < 3 else "heat", "sp": 23.0, "act": None}
+        await mgr._warmup(room, r, t + 60 * k, True, lk, False)
+    assert lk.get("warm"), lk
+    assert M.Room.airco_sp_now(room) == 23.0
+    # really switched off for 20 minutes: then the warm-up ends
+    for k in range(21):
+        await mgr._warmup(room, {"T": 17.6, "available": True, "mode": "off", "sp": 23.0, "act": None}, t + 600 + 60 * k, True, lk, False)
+    assert not lk.get("warm")
+    # hand-over pending, room falls back 0.6 K: warm-up resumes (airco still on 23)
+    lk.update({"warm": False, "warm_done": t, "warm_sp": 23.0})
+    await mgr._warmup(room, {"T": 19.3, "available": True, "mode": "heat", "sp": 23.0, "act": None}, t + 900, True, lk, False)
+    assert lk.get("warm") and lk.get("warm_done") is None, lk
+    print("WARM-LAG OK")
 asyncio.run(main())

@@ -805,7 +805,7 @@ class KlimaatManager:
         amb = _f(attrs.get("current_temperature"))
         pw_ok = pw if (r.get("pw") is not None or r.get("pw_q") in ("goed", "redelijk")) else None
         if room.defrost.observe(now_ts, heating, amb, r.get("T"), g.get("To"), g.get("RH"),
-                                str(act) if act not in BAD else None, r.get("sp"), pw_ok):
+                                str(act) if act not in BAD else None, r.get("sp"), pw_ok, r.get("H")):
             to, rh = g.get("To"), g.get("RH")
             room.add_log("Ontdooicyclus buitenunit herkend"
                          + (f" (buiten {to:.1f} °C" if to is not None else "")
@@ -1535,9 +1535,18 @@ class KlimaatManager:
             return
         wt = self._warm_target(room, lk)
         if lk.get("warm"):
-            if wt is None or r.get("mode") not in ("heat", None):
+            if wt is None:
                 lk["warm"] = False
                 return
+            if r.get("mode") not in ("heat", None):
+                # cloud airco's (AUX) still report "off" for minutes after being switched on: only a
+                # mode that stays different (someone switched it off / to cool) ends the warm-up
+                lk.setdefault("warm_off_since", now_ts)
+                if now_ts - float(lk["warm_off_since"]) > 900:
+                    lk["warm"] = False
+                    lk.pop("warm_off_since", None)
+                return
+            lk.pop("warm_off_since", None)
             if T >= wt - WARM_END:
                 if room.settings.get("steady_mode"):
                     # leave the high setting: Constant draaien starts from here (one beep less)
@@ -1549,6 +1558,14 @@ class KlimaatManager:
                     await self._warm_restore(room, lk, now_ts, active, f"Opwarmen klaar: kamer {T:.1f} °C")
             return
         if lk.get("warm_done") is not None:
+            if wt is not None and T <= wt - 0.5 and r.get("mode") == "heat" and \
+                    (r.get("sp") is None or r["sp"] >= float(lk.get("warm_sp") or 0) - 0.05):
+                # the room fell back right after the warm-up (a defrost, a door): the airco is still on
+                # the high setting, so simply keep warming instead of giving up on the hand-over
+                lk["warm"] = True
+                lk["warm_done"] = None
+                room.add_log(f"Kamer zakt terug naar {T:.1f} °C (ontdooien?) → blijft opwarmen", False, "info")
+                return
             # Constant draaien did not take over (yet): do not keep blowing on the high setting
             if wt is None or T > wt + 0.3 or now_ts - float(lk["warm_done"]) > 1200:
                 await self._warm_restore(room, lk, now_ts, active, f"Opwarmen klaar: kamer {T:.1f} °C")

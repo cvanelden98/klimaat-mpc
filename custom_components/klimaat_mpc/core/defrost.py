@@ -13,6 +13,11 @@ between the indoor unit's sensor and the room easily differs 2-4 K by itself:
 * the power (P1 estimate, every few seconds) collapses from > 0.5 kW to < 0.25 kW for 2-15 minutes
   and comes back, while the room is still far below the set point (the compressor would not stop
   there by itself). This also gives the duration of a defrost;
+* the room itself falls >= 0.4 K within 25 minutes while the airco runs at full power (set point
+  >= 2 K above the room, compressor drawing > 0.5 kW, outdoor < 6 °C) and the indoor humidity does
+  not drop (an open door/window brings in dry outdoor air and lowers it). Some units keep the
+  compressor running while defrosting (reverse cycle), so there is no power dip: seen twice at
+  ~3 °C / 86-93 % RH, 0.7-1.1 K fall in 25-60 min at 1-1.5 kW, the airco's own sensor at room level;
 * the airco's own sensor (updates only every ~30 min) falls >= 2.5 K below its own value of just
   before AND below the room temperature (while heating it normally reads warmer than the room),
   while the room sensor stays (almost) level.
@@ -102,6 +107,7 @@ class DefrostLearner:
         self.dip_since: float | None = None
         self.hard_since: float | None = None
         self.dip_full = True
+        self.rbuf: deque[tuple[float, float | None, float | None, float | None]] = deque(maxlen=40)
         self.full_now = True
 
     def to_dict(self) -> dict[str, Any]:
@@ -126,7 +132,7 @@ class DefrostLearner:
 
     def observe(self, ts: float, heating: bool, amb: float | None, room_T: float | None,
                 to: float | None, rh: float | None, action: str | None = None,
-                sp: float | None = None, pw: float | None = None) -> bool:
+                sp: float | None = None, pw: float | None = None, hum: float | None = None) -> bool:
         """Call every minute. Returns True when a new defrost was detected."""
         dt_h = 0.0 if self.last_tick is None else max(0.0, min(5.0, (ts - self.last_tick) / 60.0)) / 60.0
         self.last_tick = ts
@@ -136,6 +142,7 @@ class DefrostLearner:
         else:
             self.heat_since = None
         self.buf.append((ts, amb, room_T, heating))
+        self.rbuf.append((ts, room_T, hum, pw))
         # must the airco really heat? (set point well above the room)
         hard = heating and (sp is None or room_T is None or sp - room_T >= HARD_GAP)
         full = heating and (sp is None or room_T is None or sp - room_T >= FULL_GAP)
@@ -180,6 +187,9 @@ class DefrostLearner:
             started = False
             if action and "defrost" in str(action).lower():
                 started = True
+            elif self._room_fall(ts, full, to):
+                started = True
+                self.pre_amb = None
             elif (hard and amb is not None and room_T is not None and self.hard_since is not None
                   and ts - self.hard_since >= 600 and (to is None or to < 10.0)):
                 win = [b for b in self.buf if ts - b[0] <= 900 and b[1] is not None and b[2] is not None]
@@ -213,6 +223,26 @@ class DefrostLearner:
                 self.active_since = None
                 self.pre_amb = None
         return new
+
+    def _room_fall(self, ts: float, full: bool, to: float | None) -> bool:
+        """The room cools clearly while the airco runs flat out: no heat reaches the room."""
+        if not full or self.hard_since is None or ts - self.hard_since < 900 or to is None or to >= 6.0:
+            return False
+        win = [b for b in self.rbuf if ts - b[0] <= 1500 and b[1] is not None]
+        if len(win) < 10 or win[-1][0] - win[0][0] < 900:
+            return False
+        top = max(b[1] for b in win)
+        if win[-1][1] > top - 0.4:
+            return False
+        pws = [b[3] for b in win if b[3] is not None]
+        if len(pws) < 5 or min(pws[-5:]) < PW_RUN:
+            # no power known, or the compressor stopped: not this pattern (without power we cannot
+            # tell "running but no heat" from "stopped"; the power rule handles real dips)
+            return False
+        hs = [b[2] for b in win if b[2] is not None]
+        if len(hs) >= 2 and hs[-1] < hs[0] - 0.3:
+            return False  # humidity falling: fresh outdoor air (door/window), not a defrost
+        return True
 
     def active(self, ts: float) -> bool:
         """In a defrost or just after it (the room may dip; not a reason for the CV)."""

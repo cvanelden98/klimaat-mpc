@@ -1388,8 +1388,8 @@ class KlimaatManager:
             lsp, lmode = lk.get("sp"), lk.get("mode")
             if lk.get("warm") or lk.get("warm_done") is not None:
                 lsp = lk.get("warm_sp", lsp)
-            if lk.get("floor"):
-                lmode = "off"  # night: airco deliberately off until the night level is reached
+            if lk.get("floor") or lk.get("float"):
+                lmode = "off"  # deliberately off (night floor / free float)
             if lmode == "off" and r["mode"] not in ("off", None):
                 room.add_log("Airco wijkt na herstart af van het plan: opnieuw instellen", False, "info")
                 room.locked = lk = None
@@ -1414,6 +1414,7 @@ class KlimaatManager:
             # same segment, only the plan detail changed (boost replanned, e.g. after a restart):
             # a warm-up that was running keeps running until its normal end
             prev_warm = bool(lk and lk.get("key") == ev["key"] and lk.get("warm"))
+            prev_float = bool(lk and lk.get("float"))
             room.locked = {
                 "key": ev["key"], "kind": ev["kind"], "teff": ev.get("base", ev["teff"]), "mode": ev["mode"],
                 "boost": ev.get("boost") or 0.0, "boost_end": ev.get("boost_end"),
@@ -1436,7 +1437,13 @@ class KlimaatManager:
                 txt = self._describe(room, dict(ev, mode="off"), None) + \
                     f" (weer aan op heat {sp:.1f} °C zodra de kamer {float(ev['teff']):.1f} °C is)"
             send_sp = sp
-            wt = self._warm_target(room, room.locked)
+            keep_float = (prev_float and active and not floor and room.airco and r["T"] is not None
+                          and self._float_ok(room, room.locked, r, now_ts, margin=0.15))
+            if keep_float:
+                # the house still holds itself in the new period: no beep, the airco simply stays off
+                room.locked["float"] = True
+                txt += " — airco blijft uit: het huis blijft vanzelf op temperatuur"
+            wt = None if keep_float else self._warm_target(room, room.locked)
             sg = _sgn(room.locked)
             if (active and not floor and wt is not None and r["T"] is not None and room.airco
                     and (sg * (wt - r["T"]) >= WARM_START or (prev_warm and sg * (wt - r["T"]) > WARM_END))):
@@ -1447,7 +1454,9 @@ class KlimaatManager:
                 txt += (f" — {_warm_word(sg)}: eerst airco {send_sp:.1f} °C tot de kamer "
                         f"{wt - sg * WARM_END:.1f} °C is")
             if room.airco:
-                if active:
+                if active and keep_float:
+                    room.add_log(txt, True, "plan")
+                elif active:
                     changed = await self._airco_call(room, sp=None if floor else send_sp,
                                                      mode="off" if floor else ev["mode"])
                     if changed:
@@ -1500,27 +1509,140 @@ class KlimaatManager:
                     room.add_log("Zou instellen: " + txt, False, "advice")
                 room.replan = True
 
+        # --- free float: outside temperature + sun keep the room within the limits by themselves
+        # -> airco off (not counted as a change), back on when the room nears a limit
+        floating = False
+        if room.airco and lk:
+            floating = await self._free_float(room, r, now_ts, active, lk, paused)
+            lk = room.locked
+
         # --- warm-up: well below the day temperature -> high setting until (almost) there
-        if room.airco and lk and not room.steady.get("active"):
+        if room.airco and lk and not room.steady.get("active") and not floating:
             await self._warmup(room, r, now_ts, active, lk, paused)
 
         # --- "Constant draaien" (optional): owns the airco while it is active
         steady = False
-        if room.airco:
+        if room.airco and not floating:
             steady = await self._steady(room, r, now_ts, active, room.locked, paused)
+        elif floating:
+            room.steady_wait = "wacht: airco uit, het huis blijft vanzelf op temperatuur"
 
         # --- fan speed outside Constant draaien: quiet at night, auto during the day / pre-heat
-        if room.airco and not steady and active and not paused and lk:
+        if room.airco and not steady and not floating and active and not paused and lk:
             await self._fan_policy(room, r, now_ts, lk)
 
         # --- emergency correction with wide hysteresis (not while warming up: that is the correction)
-        if not steady and lk and r["T"] is not None and not paused and room.airco and lk.get("teff") is not None \
-                and not lk.get("warm") and lk.get("warm_done") is None:
+        if not steady and not floating and lk and r["T"] is not None and not paused and room.airco \
+                and lk.get("teff") is not None and not lk.get("warm") and lk.get("warm_done") is None:
             await self._emergency(room, r, now_ts, active)
 
         # --- CV (may switch freely, it does not beep)
         if room.cv:
             await self._control_cv(room, r, now_ts, active)
+
+    # ================================================================ free float
+    @staticmethod
+    def _float_bounds(room: Room) -> tuple[float | None, float | None]:
+        """Comfort limits the room may float between without airco (None = no limit that side)."""
+        rm = room.settings.get("room_mode")
+        if rm == "cool":
+            return None, _cool_target(room)
+        lo = room.target_now()
+        hi = room.high_now() if rm == "auto" else None
+        return lo, hi
+
+    def _float_ok(self, room: Room, lk: dict[str, Any], r: dict[str, Any], now_ts: float,
+                  margin: float = 0.3) -> bool:
+        """The room is inside the limits now and the forecast without airco stays inside them for the
+        rest of this period (at most 3 h, at least 30 min ahead)."""
+        if lk.get("mode") not in ("heat", "cool") or lk.get("warm") or lk.get("boost") or r.get("cv"):
+            return False
+        kind = lk.get("kind")
+        if kind != "occupied" and not (kind == "setback" and lk.get("mode") == "cool"
+                                       and room.settings.get("setback_mode") == "optimal"):
+            return False
+        T = r.get("T")
+        lo, hi = self._float_bounds(room)
+        if T is None or (lo is None and hi is None):
+            return False
+        if (lo is not None and T < lo + margin) or (hi is not None and T > hi - margin):
+            return False
+        plan, inp = room.plan or {}, room.plan_inputs or {}
+        ft, t0 = plan.get("free_T"), inp.get("t0")
+        if not plan.get("ok") or not ft or t0 is None or not 0 <= now_ts - t0 <= 1800:
+            return False
+        k0 = int((now_ts - t0) // STEP_S)
+        seg = next((x for x in plan.get("segments") or [] if x["key"] == lk.get("key")), None)
+        end = min(k0 + 12, seg["end"] if seg else k0 + 12)
+        if end - k0 < 2:
+            return False
+        # the forecast starts at the planned temperature: shift it to the measured one
+        shift = T - ft[k0]
+        fc = [v + shift for v in ft[k0:end + 1]]
+        return all((lo is None or v >= lo + 0.15) and (hi is None or v <= hi - 0.15) for v in fc)
+
+    async def _free_float(self, room: Room, r: dict[str, Any], now_ts: float, active: bool,
+                          lk: dict[str, Any], paused: bool) -> bool:
+        """'Vrij zweven': the airco is off while the house holds itself between the comfort limits
+        (spring/autumn, a sunny winter day, a mild summer evening). Switching off and back on is not
+        counted as a change. Returns True while floating."""
+        rs = room.settings
+        T = r.get("T")
+        lo, hi = self._float_bounds(room)
+        if lk.get("float"):
+            if paused or not active:
+                lk["float"] = False  # the user (or observe mode) has the airco now
+                return False
+            need = None
+            if not rs.get("free_float", True):
+                need = lk.get("mode")
+            elif T is not None and lo is not None and T <= lo + 0.1:
+                need = "heat"
+            elif T is not None and hi is not None and T >= hi - 0.1:
+                need = "cool"
+            if need is None:
+                return True
+            lk["float"] = False
+            lk["float_block"] = now_ts + 3600  # do not hop on/off: try again after an hour at the earliest
+            To = r.get("To") or (self.global_now.get("To") or 10.0)
+            if need == lk.get("mode") and lk.get("sp") is not None:
+                sp = lk["sp"]
+            else:
+                # e.g. an auto room that floated from heating up to the upper limit: cool now
+                lim = hi if need == "cool" else lo
+                sp = room.round_sp(room.model.offset.setpoint_for(lim, To, need))
+                lk.update({"mode": need, "teff": lim, "sp": sp})
+            why = ("instelling uitgezet" if not rs.get("free_float", True)
+                   else f"kamer {T:.1f} °C nadert de {'ondergrens' if need == 'heat' else 'bovengrens'}")
+            await self._airco_call(room, sp=sp, mode=need)
+            room.add_log(f"Vrij zweven klaar ({why}) → airco {need} {sp:.1f} °C (telt niet als wijziging)",
+                         True, "plan")
+            room.replan = True
+            return False
+        if paused or not active or not rs.get("free_float", True) or now_ts < float(lk.get("float_block") or 0) \
+                or r.get("mode") in ("off", None) or lk.get("floor"):
+            lk.pop("float_since", None)
+            return False
+        if not self._float_ok(room, lk, r, now_ts):
+            lk.pop("float_since", None)
+            return False
+        lk.setdefault("float_since", now_ts)
+        if now_ts - float(lk["float_since"]) < 900:
+            return False  # must hold for 15 min (not on one lucky forecast)
+        lk.pop("float_since", None)
+        if room.steady.get("active"):
+            await self._steady_stop(room, "het huis blijft vanzelf op temperatuur", active, False, False)
+        lk["float"] = True
+        await self._airco_call(room, sp=None, mode="off")
+        To = (self.global_now or {}).get("To")
+        lim = " en ".join(x for x in (f"boven {lo:.1f}" if lo is not None else "",
+                                      f"onder {hi:.1f}" if hi is not None else "") if x)
+        room.add_log(f"Het huis blijft vanzelf {lim} °C"
+                     + (f" (buiten {To:.0f} °C)" if To is not None else "")
+                     + " → airco uit (vrij zweven, telt niet als wijziging)", True, "plan")
+        room.replan = True
+        self.notify()
+        return True
 
     # ================================================================ warm-up
     @staticmethod

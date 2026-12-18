@@ -546,9 +546,17 @@ def optimise(prob: dict[str, Any]) -> dict[str, Any]:
         [0] * prob["n"], [None] * prob["n"], dt=pl.dt,
         init_state=prob.get("init_state", "idle"), df_loss=prob.get("df_loss"),
     )
+    # free float: the room without airco and CV (outside temperature + sun only). The control loop
+    # switches the airco off while this stays inside the comfort limits ("vrij zweven")
+    fsim = simulate(
+        prob["params"], prob["T0"], tout, prob["g3"],
+        [None] * prob["n"], ["off"] * prob["n"], [0] * prob["n"], [None] * prob["n"], dt=pl.dt,
+        init_state="idle",
+    )
     return {
         "ok": True,
         "now": now,
+        "free_T": [round(v, 3) for v in fsim["T"]],
         "events": events,
         "boost": boost,
         "T": [round(v, 3) for v in res["sim"]["T"]],

@@ -475,6 +475,9 @@ class KlimaatMpcPanel extends HTMLElement {
     if (!r.steady && r.steady_wait && !r.override && !r.manual_until && !r.fan_until) {
       ovr = `<div class="ovr steady"><span>🌀 Constant draaien – ${esc(r.steady_wait)}</span></div>`;
     }
+    if (r.locked?.float && !r.override && !r.manual_until && !r.fan_until) {
+      ovr = `<div class="ovr steady"><span>🍃 Airco uit: het huis blijft vanzelf op temperatuur (buiten + zon). Hij gaat weer aan als de kamer bij de grens komt.</span></div>`;
+    }
     if (r.steady && !r.override && !r.manual_until && !r.fan_until) {
       ovr = `<div class="ovr steady"><span>🌀 Constant draaien: airco ${r.steady.mode === "cool" ? "koelen" : "verwarmen"} ${fmt(r.steady.sp, 1, "°")}, ventilator ${esc(r.steady.fan || "")}${r.steady_learned ? ` · ${r.steady_learned} weersituaties geleerd` : ""}</span><button class="ovr-btn" data-act="steady-off" data-room="${r.area_id}" title="Constant draaien uitzetten: terug naar normaal, ventilator auto">Uit</button></div>`;
     }
@@ -820,6 +823,7 @@ class KlimaatMpcPanel extends HTMLElement {
         ${row("Voorverwarmen, maximaal", num("room", "preheat_max", rs.preheat_max, { step: 15, unit: "min" }, r.area_id), "Zo lang vóór het begin van de dagperiode mag MPC al beginnen, zodat het dan warm is. MPC kiest zelf het goedkoopste moment binnen deze tijd.")}`;
         if (r.airco) {
           html += `${grp("Airco · overdag (verwarmen en koelen)")}
+        ${row("Uit als het huis vanzelf op temperatuur blijft", chk("room", "free_float", rs.free_float !== false, r.area_id), "MPC voorspelt hoe de kamer zich zonder airco ontwikkelt, alleen door de buitentemperatuur en de zon. Blijft de kamer de komende uren (tot max. 3 uur, of tot het eind van de dagperiode) vanzelf binnen de grenzen, dan gaat de airco uit. Nadert de kamer een grens, dan gaat hij weer aan: verwarmen bij de ondergrens, koelen bij de bovengrens. Dit telt niet mee als wijziging. Vooral in de lente en herfst, op zonnige winterdagen en milde zomeravonden.<br>Daarna minstens een uur geen nieuwe poging, zodat hij niet aan/uit blijft springen.")}
         ${row("Constant draaien", chk("room", "steady_mode", !!rs.steady_mode, r.area_id), "Zodra de kamer rond de gewenste temperatuur is, zet MPC de airco op een vaste stand met een vaste, zo laag mogelijke ventilator. Dan draait hij rustig door in plaats van steeds aan/uit te gaan (zuiniger en stiller). Werkt bij verwarmen en bij koelen. MPC onthoudt per weer welke stand goed werkte (apart voor verwarmen en koelen) en stuurt hooguit 1× per uur bij.<br>Uit: normaal regelen met ventilator automatisch.")}
         ${rs.steady_mode ? row("Ventilator", selx("steady_fan", rs.steady_fan || "low", { silent: "Stil", low: "Laag", medium: "Middel" }, r.area_id), "Ventilatorstand waarmee constant draaien begint. Is het niet genoeg, dan gaat eerst de airco-stand verder en pas daarna de ventilator een stand hoger (nooit boven middel).", { sub: true })
             + row("Hoogste stand bij verwarmen", num("room", "steady_sp", rs.steady_sp ?? 23, { unit: C }, r.area_id), "De hoogste temperatuur die MPC bij verwarmen op de airco zet, ook tijdens het opwarmen. Hoger dan de kamer, zodat de airco blijft draaien; de ventilator bepaalt hoeveel warmte erin gaat.", { sub: true })

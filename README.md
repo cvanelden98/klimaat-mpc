@@ -54,6 +54,11 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
   20 °C) met ventilator auto, tot de kamer er bijna is; daarna neemt Constant draaien het over.
 - **Geleerde COP:** uit het gemeten airco-verbruik leert MPC de COP, apart voor verwarmen en koelen,
   per ventilatorstand en buitentemperatuur. Het plan gebruikt die alleen met *Geleerde COP gebruiken*.
+- **Vrij zweven:** het plan voorspelt ook hoe de kamer zich zónder airco ontwikkelt (alleen buiten +
+  zon). Blijft hij de rest van de periode (max. 3 uur) vanzelf binnen de grenzen, dan gaat de airco
+  uit; nadert de kamer een grens, dan gaat hij weer aan (verwarmen bij de onder-, koelen bij de
+  bovengrens). Telt niet als wijziging; daarna minstens een uur geen nieuwe poging. Per kamer uit te
+  zetten (*Uit als het huis vanzelf op temperatuur blijft*).
 - **Weekschema:** standaard hoort de avond bij de volgende dag: vrijdagavond krijgt de eindtijd van
   het weekend, zondagavond die van de werkdagen (per kamer uit te zetten).
 - **Nacht/afwezig met "MPC mag airco uitzetten":** is de kamer warmer dan het geplande nachtniveau, dan

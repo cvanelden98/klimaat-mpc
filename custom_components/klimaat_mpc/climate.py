@@ -221,6 +221,7 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
                                     if r.steady.get("dev") is not None else "")
                                  if r.steady.get("active") else None),
             "nacht_uit_tot_nachttemp": bool(r.locked and r.locked.get("floor")),
+            "vrij_zweven": bool(r.locked and r.locked.get("float")),
             "airco_vermogen_geschat": (r.now or {}).get("pw_est"),
             "airco_vermogen_kwaliteit": (r.now or {}).get("pw_q"),
             "constant_geleerd": len(r.steady_mem),

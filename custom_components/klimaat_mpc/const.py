@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.9.32"
+VERSION = "0.9.33"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -111,6 +111,8 @@ DEFAULT_ROOM = {
     "steady_mode": False,
     # plan with the learned COP (from the P1 power) instead of the standard formula
     "use_cop": False,
+    # airco off while outside temperature + sun keep the room within the comfort limits by themselves
+    "free_float": True,
     "steady_fan": "low",
     "steady_sp": 23.0,
     # Constant draaien / pre-cooling while cooling: the lowest airco setting (mirror of steady_sp)

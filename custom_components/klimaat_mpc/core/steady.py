@@ -17,11 +17,15 @@ from typing import Any
 
 FAN_ORDER = ["silent", "low", "medium", "high", "turbo"]
 MIN_DSP = 1.0  # Constant draaien: setpoint at least this much above the target (airco keeps running)
+# cooling: the airco's own sensor (high on the wall) reads warmer than the room, so it keeps cooling
+# with its setting at the target itself: the gentlest cooling step may lie on the target
+MIN_DSP_COOL = 0.0
 MAX_FAN = "medium"  # Constant draaien never goes above medium (noise)
 MAX_RECORDS = 300
 
 
-def build_ladder(base_fan: str, available: list[str], d_max: float, step: float = 0.5) -> list[tuple[str, float]]:
+def build_ladder(base_fan: str, available: list[str], d_max: float, step: float = 0.5,
+                 min_dsp: float = None) -> list[tuple[str, float]]:
     """Steps (fan, setpoint offset vs target), from least to most heat, in airco steps (0.5 K)."""
     avail = [f for f in FAN_ORDER if f in [a.lower() for a in available]]
     if not avail:
@@ -38,7 +42,7 @@ def build_ladder(base_fan: str, available: list[str], d_max: float, step: float 
     # never below target + MIN_DSP: lower and an airco that already heats warmer than its setting
     # (common: +1..1.5 K) simply switches off, and the room then drops >1 K/h. Less heat comes from
     # a quieter fan instead.
-    lo = min(MIN_DSP, d_max)
+    lo = min(MIN_DSP if min_dsp is None else min_dsp, d_max)
     ladder = []
     for f in avail[:avail.index(base)]:
         if f == "silent":
@@ -156,8 +160,11 @@ def ladder_index(ladder: list[tuple[str, int]], fan: str, dsp: float) -> int:
 
 
 class SteadyMemory:
-    def __init__(self, records: list[dict[str, Any]] | None = None) -> None:
+    """sign +1 for heating, -1 for cooling (warmer outside never needs less cooling)."""
+
+    def __init__(self, records: list[dict[str, Any]] | None = None, sign: int = 1) -> None:
         self.records: list[dict[str, Any]] = [dict(r) for r in (records or [])]
+        self.sign = sign
 
     def to_list(self) -> list[dict[str, Any]]:
         return self.records
@@ -227,7 +234,8 @@ class SteadyMemory:
             sxx = sum(p[3] * (p[0] - mx) ** 2 for p in pts)
             if sxx > 1e-6:
                 b = sum(p[3] * (p[0] - mx) * (p[2] - my) for p in pts) / sxx
-                b = min(0.0, b)  # colder outside never needs less heat
+                # colder outside never needs less heat; warmer outside never needs less cooling
+                b = min(0.0, b) if self.sign > 0 else max(0.0, b)
                 return self._clamp(my + b * (To - mx), ladder), "afgeleid"
         return None
 

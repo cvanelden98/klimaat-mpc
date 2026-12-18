@@ -178,17 +178,20 @@ def learn_step(model: RoomModel, samples: Sequence[dict[str, Any]], rated_kw: fl
         model.learn_cv(slope, Tm, To, g, 0.0)
         info["learned"].append("cv")
 
-    # COP (heating): heat the airco delivered (room slope minus passive cooling) vs measured power,
-    # per fan class. Learned and shown always; the planner uses it only when the option is on.
+    # COP: heat the airco delivered (room slope minus passive cooling) vs measured power, per fan
+    # class; cooling the mirror image (heat removed = passive warming minus room slope).
+    # Learned and shown always; the planner uses it only when the option is on.
     pws = [s.get("pw") for s in win]
     fq = [bool(s.get("fq")) for s in win]
-    if (all(p is not None for p in pws) and all(s.get("mode") == "heat" for s in win) and cv == 0
-            and not cv_tail and not df
+    cmode = win[0].get("mode") if win else None
+    if (cmode in ("heat", "cool") and all(p is not None for p in pws) and all(s.get("mode") == cmode for s in win)
+            and cv == 0 and not cv_tail and not df
             and not any(s.get("win") for s in win) and all(x == fq[0] for x in fq)):
         pm = sum(pws) / n
-        th = (slope - model.passive_rate(Tm, To, g)) * model.c_eff()
+        sgn = 1.0 if cmode == "heat" else -1.0
+        th = sgn * (slope - model.passive_rate(Tm, To, g)) * model.c_eff()
         if pm >= 0.15 and th > 0.2 and 1.0 <= th / pm <= 7.0:
-            model.cop.add("laag" if fq[0] else "auto", To, th, pm)
+            model.cop.add(("laag" if fq[0] else "auto") + ("" if cmode == "heat" else "_koel"), To, th, pm)
             info["learned"].append("cop")
             info["cop"] = round(th / pm, 2)
     return info

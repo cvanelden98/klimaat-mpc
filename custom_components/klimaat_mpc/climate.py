@@ -216,7 +216,7 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
                         + str(e["text"])[:160] for e in r.log[-8:]][::-1],
             "ontdooien": r.defrost.summary(time.time(), (r.mgr.global_now or {}).get("To"),
                                            (r.mgr.global_now or {}).get("RH")) if r.airco else None,
-            "constant_draaien": (f"heat {r.steady['sp']:.1f} °C, ventilator {r.steady.get('fan')}"
+            "constant_draaien": (f"{r.steady.get('mode') or 'heat'} {r.steady['sp']:.1f} °C, ventilator {r.steady.get('fan')}"
                                  + (f"; kamer {r.steady['dev']:+.2f} K, verwacht {r.steady['exp']:+.2f} K"
                                     if r.steady.get("dev") is not None else "")
                                  if r.steady.get("active") else None),
@@ -227,7 +227,7 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
             "constant_status": r.steady_wait,
             # learned heating COP per fan class and outdoor band ("0" = 0..4 °C): [COP, measurements]
             "cop_geleerd": ({c: {str(b): [round(v, 2), round(w)] for cc, b, v, w in r.model.cop.summary() if cc == c}
-                             for c in ("laag", "auto")} if r.airco else None),
+                             for c in ("laag", "auto", "laag_koel", "auto_koel")} if r.airco else None),
             "leervoortgang": round(100 * r.model.passive.confidence()),
             "leermetingen": r.model.passive.count,
             "offset_metingen": r.model.offset.count("heat") + r.model.offset.count("cool"),

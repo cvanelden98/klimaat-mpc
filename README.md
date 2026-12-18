@@ -46,6 +46,16 @@ Zelflerende *model predictive control* voor airco (warmtepomp) + CV in Home Assi
   hij terug naar normaal (ventilator auto) en start later vanzelf opnieuw. Uitzetten (schakelaar *Constant draaien* of de knop *Uit* op de
   kamerkaart) = direct terug naar het normale gedrag. Tijdens constant draaien leert MPC geen
   airco-afwijking (die stand zegt niets over de normale regeling).
+  **Bij koelen** werkt het als spiegelbeeld: een vaste lage stand (standaard cool 20 °C, *Laagste stand
+  bij koelen*) met zo laag mogelijke ventilator, een apart geheugen voor koelen, en de minst koelende
+  stand mag op de koelgrens zelf liggen (de sensor van de airco hangt hoog en meet warmer).
+- **Opwarmen / afkoelen:** ligt de kamer bij het begin van de dag nog ver van de gewenste temperatuur
+  (≥0,6 °C), dan draait de airco eerst op de hoogste (verwarmen, 23 °C) of laagste stand (koelen,
+  20 °C) met ventilator auto, tot de kamer er bijna is; daarna neemt Constant draaien het over.
+- **Geleerde COP:** uit het gemeten airco-verbruik leert MPC de COP, apart voor verwarmen en koelen,
+  per ventilatorstand en buitentemperatuur. Het plan gebruikt die alleen met *Geleerde COP gebruiken*.
+- **Weekschema:** standaard hoort de avond bij de volgende dag: vrijdagavond krijgt de eindtijd van
+  het weekend, zondagavond die van de werkdagen (per kamer uit te zetten).
 - **Nacht/afwezig met "MPC mag airco uitzetten":** is de kamer warmer dan het geplande nachtniveau, dan
   gaat de airco echt **uit** (hij zou anders alleen stand-by staan) en pas weer aan op dat niveau zodra
   de kamer daar is. Dat bespaart, en juist in die uit-periode leert MPC hoe snel het huis afkoelt.

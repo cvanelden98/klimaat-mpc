@@ -3,7 +3,7 @@ from __future__ import annotations
 
 DOMAIN = "klimaat_mpc"
 NAME = "Klimaat MPC"
-VERSION = "0.9.31"
+VERSION = "0.9.32"
 
 PLATFORMS = ["climate", "sensor", "switch", "number", "time", "select"]
 
@@ -82,6 +82,8 @@ DEFAULT_ROOM = {
     "weekday_end": "22:30",
     "weekend_start": "08:00",
     "weekend_end": "23:00",
+    # Friday evening = weekend end time, Sunday evening = weekday end time
+    "evening_weekend": True,
     "room_mode": "auto",
     "setback_mode": "auto",
     "cv_strategy": "assist",
@@ -111,6 +113,8 @@ DEFAULT_ROOM = {
     "use_cop": False,
     "steady_fan": "low",
     "steady_sp": 23.0,
+    # Constant draaien / pre-cooling while cooling: the lowest airco setting (mirror of steady_sp)
+    "steady_sp_cool": 20.0,
 }
 
 ROOM_MODES = ["auto", "heat", "cool", "off"]

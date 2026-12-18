@@ -1,4 +1,7 @@
-"""Learned COP of the airco (heating), per fan class and outdoor temperature band (pure python).
+"""Learned COP of the airco, per fan class and outdoor temperature band (pure python).
+
+Heating classes "laag"/"auto", cooling classes "laag_koel"/"auto_koel" (for cooling the "heat" is
+the heat removed from the room, so the value is the EER).
 
 Heat delivered comes from the room model (room slope minus passive cooling, times the room's heat
 capacity c_eff); electricity from the measured airco power (P1 estimate). The absolute value
@@ -14,7 +17,12 @@ from typing import Any
 BAND_K = 4.0  # outdoor temperature band width
 DECAY = 0.99  # per update of a band: effective memory ±100 windows (8 h of running)
 MIN_N = 6.0  # windows before a band is trusted
-CLASSES = ("laag", "auto")
+CLASSES = ("laag", "auto", "laag_koel", "auto_koel")
+
+
+def _shift(cls: str) -> float:
+    """Usual change of the COP per K outdoor: heating +0.075 (milder = better), cooling -0.12."""
+    return -0.12 if cls.endswith("_koel") else 0.075
 
 
 def _band(To: float) -> int:
@@ -51,7 +59,7 @@ class CopLearner:
             if v and v[2] >= MIN_N and v[1] > 0:
                 c = v[0] / v[1]
                 mid = (b + off + 0.5) * BAND_K
-                best = c + 0.075 * (To - mid)
+                best = c + _shift(cls) * (To - mid)
                 break
         if best is None:
             return None
@@ -96,5 +104,5 @@ def cop_lookup(table: dict[str, dict[str, float]] | None, cls: str, To: float) -
         c = t.get(str((b + off) * int(BAND_K)))
         if c is not None:
             mid = (b + off + 0.5) * BAND_K
-            return max(1.2, min(7.0, c + 0.075 * (To - mid)))
+            return max(1.2, min(7.0, c + _shift(cls) * (To - mid)))
     return None

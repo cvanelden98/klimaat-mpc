@@ -55,7 +55,7 @@ from .const import (
 )
 from .core.learner import learn_step, offset_step, score_predictions
 from .core.aircopower import AircoPowerEstimator
-from .core.steady import SteadyMemory, build_ladder, ladder_index, room_trend, steady_decide
+from .core.steady import MIN_DSP_COOL, SteadyMemory, build_ladder, ladder_index, room_trend, steady_decide
 from .core.optimizer import optimise
 from .core.presence import ArrivalLearner
 from .core.defrost import DefrostLearner
@@ -99,6 +99,29 @@ QUIET_FANS = ("low", "silent", "quiet", "mute", "sleep", "lowest")
 # warm-up: start when the room is this far below the day temperature, stop this close to it
 WARM_START = 0.6
 WARM_END = 0.2
+
+
+def _sgn(lk: dict[str, Any] | None) -> int:
+    """+1 heating, -1 cooling: cooling is the mirror image of heating (warm-up, Constant draaien)."""
+    return -1 if (lk or {}).get("mode") == "cool" else 1
+
+
+def _warm_word(sg: int) -> str:
+    return "afkoelen" if sg < 0 else "opwarmen"
+
+
+def _cool_target(room: "Room") -> float | None:
+    """What cooling holds the room at: the day temperature of a cooling-only room, else the upper
+    limit (an auto room switches to cooling above it, see _regime_switch)."""
+    if room.settings.get("room_mode") == "cool":
+        return room.target_now()
+    return room.high_now()
+
+
+def _mirror(samples: list[dict[str, Any]], target: float) -> list[dict[str, Any]]:
+    """Room temperatures mirrored around the target: cooling 'too warm' becomes heating 'too cold',
+    so the Constant draaien logic (written for heating) works unchanged for cooling."""
+    return [dict(x, T=2 * target - x["T"]) if x.get("T") is not None else x for x in samples]
 
 
 def _is_quiet(fan: Any) -> bool:
@@ -162,6 +185,7 @@ class Room:
         self.fan_policy_last: tuple | None = None
         self.fan_policy_ts = 0.0  # why Constant draaien has not started (shown in HA/panel)
         self.steady_mem = SteadyMemory()  # which steady setting held the room, in which weather
+        self.steady_mem_cool = SteadyMemory(sign=-1)  # the same for cooling
         self.defrost = DefrostLearner()  # defrost cycles of the outdoor unit (detected + predicted)
         self.cv_last_on = 0.0  # last moment the CV was heating (radiators keep giving heat after)
         self.cv_eta = None  # expected minutes to the target at the current rise (CV assist)
@@ -357,6 +381,7 @@ class Room:
             "samples": list(self.samples),
             "steady": self.steady,
             "steady_mem": self.steady_mem.to_list(),
+            "steady_mem_cool": self.steady_mem_cool.to_list(),
             "defrost": self.defrost.to_dict(),
             "cv_last_on": self.cv_last_on,
         }
@@ -374,6 +399,7 @@ class Room:
         self.samples = deque(d.get("samples") or [], maxlen=self.samples.maxlen)
         self.steady = dict(d.get("steady") or {})
         self.steady_mem = SteadyMemory(d.get("steady_mem"))
+        self.steady_mem_cool = SteadyMemory(d.get("steady_mem_cool"), sign=-1)
         self.defrost = DefrostLearner(d.get("defrost"))
         self.cv_last_on = float(d.get("cv_last_on") or 0.0)
 
@@ -588,7 +614,7 @@ class KlimaatManager:
         room.settings[key] = value
         if key == "hidden":
             room.settings["hidden_set"] = True  # explicit choice beats the automatic default
-        if key in ("steady_mode", "steady_fan", "steady_sp") and room.steady.get("active"):
+        if key in ("steady_mode", "steady_fan", "steady_sp", "steady_sp_cool") and room.steady.get("active"):
             # stop "Constant draaien" now (it restarts with the new fan / setpoint once stable)
             room.steady["stop"] = "instelling gewijzigd"
         if key in ("day_temp", "night_temp", "day_cool", "cool_max", "room_mode", "setback_mode", "cv_strategy",
@@ -1411,14 +1437,15 @@ class KlimaatManager:
                     f" (weer aan op heat {sp:.1f} °C zodra de kamer {float(ev['teff']):.1f} °C is)"
             send_sp = sp
             wt = self._warm_target(room, room.locked)
+            sg = _sgn(room.locked)
             if (active and not floor and wt is not None and r["T"] is not None and room.airco
-                    and (r["T"] <= wt - WARM_START or (prev_warm and r["T"] < wt - WARM_END))):
-                # day segment / pre-heat while the room is still well below the day temperature:
-                # warm up on a high setting first (the planned one is a steady-state setting)
+                    and (sg * (wt - r["T"]) >= WARM_START or (prev_warm and sg * (wt - r["T"]) > WARM_END))):
+                # day segment / pre-heat (pre-cool) while the room is still far from the day temperature:
+                # run on a high (low) setting first (the planned one is a steady-state setting)
                 send_sp = self._warm_sp(room, room.locked)
                 room.locked.update({"warm": True, "warm_sp": send_sp})
-                txt += (f" — opwarmen: eerst airco {send_sp:.1f} °C tot de kamer "
-                        f"{wt - WARM_END:.1f} °C is")
+                txt += (f" — {_warm_word(sg)}: eerst airco {send_sp:.1f} °C tot de kamer "
+                        f"{wt - sg * WARM_END:.1f} °C is")
             if room.airco:
                 if active:
                     changed = await self._airco_call(room, sp=None if floor else send_sp,
@@ -1498,9 +1525,11 @@ class KlimaatManager:
     # ================================================================ warm-up
     @staticmethod
     def _warm_target(room: Room, lk: dict[str, Any] | None) -> float | None:
-        """Day temperature to warm up to, or None when warm-up does not apply (night, cooling, off)."""
-        if not lk or lk.get("kind") != "occupied" or lk.get("mode") != "heat" or lk.get("sp") is None:
+        """Day temperature to warm up (cool down) to, or None when it does not apply (night, off)."""
+        if not lk or lk.get("kind") != "occupied" or lk.get("mode") not in ("heat", "cool") or lk.get("sp") is None:
             return None
+        if lk.get("mode") == "cool":
+            return _cool_target(room)
         return room.target_now()
 
     @staticmethod
@@ -1509,14 +1538,19 @@ class KlimaatManager:
         (warmer) sensor long before the room is warm. The Constant draaien setting (default 23 °C),
         at least 2 K above the planned setting."""
         rs = room.settings
+        if lk.get("mode") == "cool":
+            # mirror image: a low setting (Constant draaien cooling setting, default 20 °C), at least
+            # 2 K below the planned one
+            return room.round_sp(min(float(rs.get("steady_sp_cool") or 20.0), float(lk["sp"]) - 2.0))
         return room.round_sp(max(float(rs.get("steady_sp") or 23.0), float(lk["sp"]) + 2.0))
 
     async def _warm_restore(self, room: Room, lk: dict[str, Any], now_ts: float, active: bool, why: str) -> None:
         lk["warm"] = False
         lk["warm_done"] = None
-        txt = f"{why} → airco terug naar heat {lk['sp']:.1f} °C"
+        mode = "cool" if lk.get("mode") == "cool" else "heat"
+        txt = f"{why} → airco terug naar {mode} {lk['sp']:.1f} °C"
         if active:
-            if await self._airco_call(room, sp=lk["sp"], mode="heat"):
+            if await self._airco_call(room, sp=lk["sp"], mode=mode):
                 room.changes.append(now_ts)
             room.add_log(txt, True, "plan")
         room.replan = True
@@ -1534,11 +1568,15 @@ class KlimaatManager:
         if paused or T is None or not active:
             return
         wt = self._warm_target(room, lk)
+        sg = _sgn(lk)
+        mode = "cool" if sg < 0 else "heat"
+        word = _warm_word(sg)
+        gap = None if wt is None else sg * (wt - T)  # > 0: still to warm up (cool down)
         if lk.get("warm"):
             if wt is None:
                 lk["warm"] = False
                 return
-            if r.get("mode") not in ("heat", None):
+            if r.get("mode") not in (mode, None):
                 # cloud airco's (AUX) still report "off" for minutes after being switched on: only a
                 # mode that stays different (someone switched it off / to cool) ends the warm-up
                 lk.setdefault("warm_off_since", now_ts)
@@ -1547,37 +1585,38 @@ class KlimaatManager:
                     lk.pop("warm_off_since", None)
                 return
             lk.pop("warm_off_since", None)
-            if T >= wt - WARM_END:
+            if gap <= WARM_END:
                 if room.settings.get("steady_mode"):
                     # leave the high setting: Constant draaien starts from here (one beep less)
                     lk["warm"] = False
                     lk["warm_done"] = now_ts
-                    room.add_log(f"Opwarmen klaar: kamer {T:.1f} °C → Constant draaien neemt het over",
+                    room.add_log(f"{word.capitalize()} klaar: kamer {T:.1f} °C → Constant draaien neemt het over",
                                  False, "info")
                 else:
-                    await self._warm_restore(room, lk, now_ts, active, f"Opwarmen klaar: kamer {T:.1f} °C")
+                    await self._warm_restore(room, lk, now_ts, active, f"{word.capitalize()} klaar: kamer {T:.1f} °C")
             return
         if lk.get("warm_done") is not None:
-            if wt is not None and T <= wt - 0.5 and r.get("mode") == "heat" and \
-                    (r.get("sp") is None or r["sp"] >= float(lk.get("warm_sp") or 0) - 0.05):
+            if wt is not None and gap >= 0.5 and r.get("mode") == mode and \
+                    (r.get("sp") is None or sg * (r["sp"] - float(lk.get("warm_sp") or 0)) >= -0.05):
                 # the room fell back right after the warm-up (a defrost, a door): the airco is still on
                 # the high setting, so simply keep warming instead of giving up on the hand-over
                 lk["warm"] = True
                 lk["warm_done"] = None
-                room.add_log(f"Kamer zakt terug naar {T:.1f} °C (ontdooien?) → blijft opwarmen", False, "info")
+                room.add_log(f"Kamer {'zakt' if sg > 0 else 'stijgt'} terug naar {T:.1f} °C"
+                             f"{' (ontdooien?)' if sg > 0 else ''} → blijft {word}", False, "info")
                 return
             # Constant draaien did not take over (yet): do not keep blowing on the high setting
-            if wt is None or T > wt + 0.3 or now_ts - float(lk["warm_done"]) > 1200:
-                await self._warm_restore(room, lk, now_ts, active, f"Opwarmen klaar: kamer {T:.1f} °C")
+            if wt is None or gap < -0.3 or now_ts - float(lk["warm_done"]) > 1200:
+                await self._warm_restore(room, lk, now_ts, active, f"{word.capitalize()} klaar: kamer {T:.1f} °C")
             return
         # well below the day temperature (10 min), or stuck a little below it: the planned setting
         # does not get the room there (20 min without rising)
-        far = wt is not None and T <= wt - WARM_START
+        far = wt is not None and gap >= WARM_START
         stuck = False
-        if wt is not None and not far and T <= wt - 0.3:
+        if wt is not None and not far and gap >= 0.3:
             old = [s["T"] for s in room.samples if s.get("T") is not None and now_ts - 1500 <= s["t"] <= now_ts - 1100]
-            stuck = bool(old) and T - old[0] < 0.1
-        if wt is None or r.get("mode") != "heat" or not (far or stuck):
+            stuck = bool(old) and sg * (T - old[0]) < 0.1
+        if wt is None or r.get("mode") != mode or not (far or stuck):
             lk.pop("wcold_since", None)
             return
         lk.setdefault("wcold_since", now_ts)
@@ -1589,11 +1628,12 @@ class KlimaatManager:
         wsp = self._warm_sp(room, lk)
         lk.update({"warm": True, "warm_sp": wsp})
         lk.pop("wcold_since", None)
-        if await self._airco_call(room, sp=wsp, mode="heat"):
+        if await self._airco_call(room, sp=wsp, mode=mode):
             room.changes.append(now_ts)
-        room.add_log(f"Kamer {T:.1f} °C {'ligt ruim onder' if far else 'blijft hangen onder'} {wt:.1f} °C "
-                     f"→ opwarmen: airco heat {wsp:.1f} °C "
-                     f"tot de kamer {wt - WARM_END:.1f} °C is", True, "plan")
+        side = ("onder" if sg > 0 else "boven")
+        room.add_log(f"Kamer {T:.1f} °C {'ligt ruim ' + side if far else 'blijft hangen ' + side} {wt:.1f} °C "
+                     f"→ {word}: airco {mode} {wsp:.1f} °C "
+                     f"tot de kamer {wt - sg * WARM_END:.1f} °C is", True, "plan")
         room.replan = True
 
     async def _fan_policy(self, room: Room, r: dict[str, Any], now_ts: float, lk: dict[str, Any]) -> None:
@@ -1692,10 +1732,16 @@ class KlimaatManager:
         room.replan = True
         self.notify()
 
-    def _steady_ladder(self, room: Room, target: float) -> list[tuple[str, int]]:
+    def _steady_ladder(self, room: Room, target: float, sg: int = 1) -> list[tuple[str, int]]:
+        """Steps from little to much heat (cooling: little to much cooling); offsets count away from
+        the target (cooling: setpoint = target - offset)."""
         rs = room.settings
-        d_max = float(rs.get("steady_sp") or 23.0) - target
-        return build_ladder(str(rs.get("steady_fan") or "low"), self._fan_modes(room), d_max, room.airco_step())
+        if sg < 0:
+            d_max = target - float(rs.get("steady_sp_cool") or 20.0)
+        else:
+            d_max = float(rs.get("steady_sp") or 23.0) - target
+        return build_ladder(str(rs.get("steady_fan") or "low"), self._fan_modes(room), d_max, room.airco_step(),
+                            MIN_DSP_COOL if sg < 0 else None)
 
     def _steady_weather(self) -> tuple[float, float]:
         g = self.global_now or {}
@@ -1705,10 +1751,11 @@ class KlimaatManager:
                             now_ts: float) -> tuple[float, str | None, bool]:
         fan_key, d = ladder[i]
         fan = self._fan_name(room, fan_key)
-        sp = room.round_sp(target + d)
+        mode = room.steady.get("mode") or "heat"
+        sp = room.round_sp(target + (-d if mode == "cool" else d))
         changed = False
         if sp != room.steady.get("sp") or not room.steady.get("active"):
-            changed = await self._airco_call(room, sp=sp, mode="heat") or changed
+            changed = await self._airco_call(room, sp=sp, mode=mode) or changed
         if fan != room.steady.get("fan"):
             changed = await self._set_fan(room, fan) or changed
         if changed:
@@ -1731,9 +1778,14 @@ class KlimaatManager:
         st = room.steady
         hand = paused or room.override_active()
         want = bool(rs.get("steady_mode")) and active and r["available"] and lk is not None \
-            and lk.get("kind") == "occupied" and lk.get("mode") == "heat" and not hand \
+            and lk.get("kind") == "occupied" and lk.get("mode") in ("heat", "cool") and not hand \
             and r["T"] is not None
-        target = room.target_now()
+        # cooling is the mirror image of heating: the same logic on mirrored temperatures
+        mode = st.get("mode") if st.get("active") else (lk or {}).get("mode")
+        mode = "cool" if mode == "cool" else "heat"
+        sg = -1 if mode == "cool" else 1
+        target = _cool_target(room) if sg < 0 else room.target_now()
+        mem = room.steady_mem_cool if sg < 0 else room.steady_mem
         To, ghi = self._steady_weather()
 
         if st.get("active"):
@@ -1751,36 +1803,42 @@ class KlimaatManager:
                 # the fan follows the night/day fan choice of _fan_policy (one command, not two)
                 await self._steady_stop(room, "einde dagdeel", active, False, False)
                 return False
-            if r["mode"] not in ("heat", None):
+            if r["mode"] not in (mode, None):
                 await self._steady_stop(room, f"airco staat op {r['mode']}", active, True, True)
                 return False
             if room.settings.get("room_mode") == "auto" and await self._regime_switch(room, r, now_ts, active):
-                if (room.locked or {}).get("mode") == "cool":
-                    await self._steady_stop(room, "koelen nodig", active, True, False)
+                if (room.locked or {}).get("mode") not in (mode, None):
+                    await self._steady_stop(room, "koelen nodig" if mode == "heat" else "verwarmen nodig",
+                                            active, True, False)
                 return True
             if target is None:
                 return True
-            ladder = self._steady_ladder(room, target)
+            ladder = self._steady_ladder(room, target, sg)
             fan_key = str(st.get("fan") or "low").lower()
-            i = ladder_index(ladder, fan_key, float(st["sp"]) - target)
-            dsp = float(st["sp"]) - target
+            i = ladder_index(ladder, fan_key, sg * (float(st["sp"]) - target))
+            dsp = sg * (float(st["sp"]) - target)
             # an hour on target with this setting: remember it for this weather
             hs = [x for x in list(room.samples)[-12:] if x.get("T") is not None]
             hour = [x["T"] for x in hs]
             if len(hs) >= 10 and abs(_slope_kh([x["t"] for x in hs], hour)) < 0.15 \
                     and abs(sum(hour) / len(hour) - target) <= 0.25 and max(abs(v - target) for v in hour) <= 0.5 \
                     and now_ts - st.get("last_adj", 0) >= 3600 and now_ts - st.get("last_rec", 0) >= 3600:
-                room.steady_mem.record(To, ghi, fan_key, dsp, now_ts)
+                mem.record(To, ghi, fan_key, dsp, now_ts)
                 st["last_rec"] = now_ts
-            action, new_i, dev, exp = steady_decide(list(room.samples), now_ts, target, st, i, len(ladder))
+            smp = list(room.samples) if sg > 0 else _mirror(list(room.samples), target)
+            action, new_i, dev, exp = steady_decide(smp, now_ts, target, st, i, len(ladder))
+            dev, exp = sg * dev, sg * exp  # shown/logged as real deviations
             st["dev"], st["exp"] = round(dev, 2), round(exp, 2)
             if action == "hold":
                 return True
             # this setting does not hold the room in this weather
-            room.steady_mem.penalize(To, ghi, fan_key, dsp)
+            mem.penalize(To, ghi, fan_key, dsp)
             if action != "adjust":
-                why = {"stop_big": f"afwijking {dev:+.1f} K", "stop_warm": "blijft te warm",
-                       "stop_cold": "blijft te koud"}[action]
+                # (mirrored for cooling: "least cooling and still too cold" = stop_warm)
+                too_much = "blijft te warm" if sg > 0 else "blijft te koud"
+                too_little = "blijft te koud" if sg > 0 else "blijft te warm"
+                why = {"stop_big": f"afwijking {dev:+.1f} K", "stop_warm": too_much,
+                       "stop_cold": too_little}[action]
                 # do not start again right away when it was too warm; when the room got too cold the
                 # normal control takes over at once and Constant draaien may start again as soon as
                 # the room is back on temperature
@@ -1790,7 +1848,7 @@ class KlimaatManager:
             sp, fan, _ = await self._steady_apply(room, ladder, new_i, target, now_ts)
             st.update({"sp": sp, "fan": fan, "last_adj": now_ts, "out_since": None})
             room.add_log(f"Constant draaien bijgestuurd: kamer {dev:+.2f} K, verwacht {exp:+.2f} K over 45 min "
-                         f"→ airco heat {sp:.1f} °C, ventilator {fan}", True, "plan")
+                         f"→ airco {mode} {sp:.1f} °C, ventilator {fan}", True, "plan")
             self.notify()
             return True
 
@@ -1806,8 +1864,8 @@ class KlimaatManager:
                 room.steady_wait = "wacht: override/handmatige bediening loopt"
             elif lk is None or lk.get("kind") != "occupied":
                 room.steady_wait = "wacht: alleen overdag (tijdens het schema)"
-            elif lk.get("mode") != "heat":
-                room.steady_wait = f"wacht: airco staat niet op verwarmen ({lk.get('mode')})"
+            elif lk.get("mode") not in ("heat", "cool"):
+                room.steady_wait = f"wacht: airco staat niet op verwarmen of koelen ({lk.get('mode')})"
             else:
                 room.steady_wait = "wacht: geen kamertemperatuur/airco"
             return False
@@ -1818,13 +1876,14 @@ class KlimaatManager:
             hhmm = dt_util.as_local(dt_util.utc_from_timestamp(retry)).strftime("%H:%M")
             room.steady_wait = f"wacht: net gestopt, opnieuw proberen na {hhmm}"
             return False
-        tr = room_trend(list(room.samples), now_ts)
+        tr = room_trend(list(room.samples) if sg > 0 else _mirror(list(room.samples), target), now_ts)
         if tr is None:
             room.steady_wait = "wacht: nog te weinig metingen (5 min)"
             return False
-        mean, slope, _ = tr
+        mean, slope, _ = tr  # mirrored for cooling (mean below target = too warm)
+        real = target + sg * (mean - target)
         if lk.get("warm"):
-            room.steady_wait = f"wacht: eerst opwarmen (kamer {mean:.1f} °C)"
+            room.steady_wait = f"wacht: eerst {_warm_word(sg)} (kamer {real:.1f} °C)"
             return False
         # right after warm-up: hand over directly. The airco is changed anyway (otherwise back to the
         # planned setting, which is what leaves the room just below the target), so the change budget
@@ -1835,9 +1894,9 @@ class KlimaatManager:
         # start as soon as the room is within reach of the target (further below: warm-up first);
         # Constant draaien itself steps up when the room stays below the target
         if not (-WARM_START < mean - target <= 0.4) or slope > max_slope or slope < -1.0:
-            room.steady_wait = (f"wacht: kamer {mean:.1f} °C (trend {slope:+.1f} K/u); start zodra hij "
-                                f"tussen {target - WARM_START:.1f} en {target + 0.4:.1f} °C is en niet snel "
-                                "verandert")
+            lo_, hi_ = sorted((target - sg * WARM_START, target + sg * 0.4))
+            room.steady_wait = (f"wacht: kamer {real:.1f} °C (trend {sg * slope:+.1f} K/u); start zodra hij "
+                                f"tussen {lo_:.1f} en {hi_:.1f} °C is en niet snel verandert")
             return False
         if not handover and room.changes_24h() >= int(rs["max_changes"]) + 6:  # see _warmup: looser limit
             room.steady_wait = "wacht: maximum aantal airco-wijzigingen voor vandaag bereikt"
@@ -1848,8 +1907,8 @@ class KlimaatManager:
                          f"'{rs.get('steady_fan')}' niet", False, "error")
             room.steady_ok_since = None
             return False
-        ladder = self._steady_ladder(room, target)
-        pred = room.steady_mem.predict(To, ghi, ladder)
+        ladder = self._steady_ladder(room, target, sg)
+        pred = mem.predict(To, ghi, ladder)
         # default: the configured fan at the configured setpoint (the ladder may start with "silent")
         bf = str(rs.get("steady_fan") or "low").lower()
         base_top = max((i for i, (f, _) in enumerate(ladder) if f == bf),
@@ -1859,12 +1918,12 @@ class KlimaatManager:
             i -= 1  # still warming up (pre-heat momentum): start a little lower
         lk.pop("warm_done", None)
         lk.pop("wcold_since", None)
-        room.steady = {"active": True, "key": lk["key"], "sp": None, "fan": None}
+        room.steady = {"active": True, "key": lk["key"], "sp": None, "fan": None, "mode": mode}
         sp, fan, _ = await self._steady_apply(room, ladder, i, target, now_ts)
         room.steady.update({"sp": sp, "fan": fan, "since": now_ts, "last_adj": now_ts, "dev_since": None,
                             "last_rec": now_ts})
         how = f" ({pred[1]} bij {To:.0f} °C buiten)" if pred else " (standaard, nog niets geleerd)"
-        room.add_log(f"Constant draaien: kamer stabiel op {mean:.1f} °C → airco heat {sp:.1f} °C, "
+        room.add_log(f"Constant draaien: kamer stabiel op {real:.1f} °C → airco {mode} {sp:.1f} °C, "
                      f"ventilator {fan}{how}", True, "plan")
         self.notify()
         return True
@@ -2227,7 +2286,7 @@ class KlimaatManager:
             "override": room.override if room.override and room.override["until"] > time.time() else None,
             "manual_until": room.manual_until or None,
             "fan_until": room.fan_until or None,
-            "steady_learned": len(room.steady_mem),
+            "steady_learned": len(room.steady_mem) + len(room.steady_mem_cool),
             "steady_wait": room.steady_wait,
             "steady": ({"sp": room.steady.get("sp"), "fan": room.steady.get("fan"), "since": room.steady.get("since")}
                        if room.steady.get("active") else None),
@@ -2279,12 +2338,13 @@ class KlimaatManager:
                         f". Max. koelsnelheid bij 30 °C: {m.capacity('cool', 30):.1f} °C/u."})
             rows = m.cop.summary()
             if rows:
-                names = {"laag": "ventilator laag", "auto": "ventilator auto"}
+                names = {"laag": "verwarmen, ventilator laag", "auto": "verwarmen, ventilator auto",
+                         "laag_koel": "koelen, ventilator laag", "auto_koel": "koelen, ventilator auto"}
                 parts = [f"{names.get(c, c)} {b}…{b + 4} °C buiten: {v:.1f} ({w:.0f}×)"
                          for c, b, v, w in rows]
                 use = "gebruikt in het plan" if room.settings.get("use_cop") else \
                     "alleen geleerd, het plan rekent nog met de standaardformule"
-                out.append({"title": "COP verwarmen (geschat)",
+                out.append({"title": "COP (geschat)",
                             "text": "Geleverde warmte (model) ÷ gemeten airco-stroom: " + "; ".join(parts) +
                                     f". Standaardformule: {cop_heat(0):.1f} bij 0 °C, {cop_heat(7):.1f} bij 7 °C. "
                                     "Absoluut ±25% onzeker (warmte via het nominale vermogen), onderling goed "

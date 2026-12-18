@@ -279,9 +279,10 @@ class _Planner:
                 to = p["tout"][k]
                 th = abs(act) * c_eff
                 lc = None
-                if act > 0 and cop_tab:
+                if cop_tab:
                     night = self.segs[segidx[k]]["kind"] in ("setback", "vacation")
-                    lc = cop_lookup(cop_tab, "laag" if (night and p.get("night_quiet")) else "auto", to)
+                    cls = "laag" if (night and p.get("night_quiet")) else "auto"
+                    lc = cop_lookup(cop_tab, cls if act > 0 else cls + "_koel", to)
                 if lc:
                     elec = th / lc  # learned from measured power: no extra scale
                 else:

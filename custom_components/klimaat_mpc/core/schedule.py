@@ -19,15 +19,32 @@ def parse_time(v: Any, default: str) -> time:
 
 
 def occupied_intervals(now: datetime, hours: float, rs: dict[str, Any]) -> list[tuple[datetime, datetime]]:
-    """Day-periods (local time) overlapping [now - 1 day, now + hours]."""
+    """Day-periods (local time) overlapping [now - 1 day, now + hours].
+
+    With `evening_weekend` (default on) the evening follows the next day: Friday evening uses the
+    weekend end time (later to bed), Sunday evening the weekday one (work on Monday). Mornings
+    follow the day itself. A period that runs over midnight (e.g. a cooled bedroom 22:30-07:00)
+    belongs to its evening.
+    """
     out = []
     start_date = (now - timedelta(days=1)).date()
     days = int(hours // 24) + 3
+    shift = rs.get("evening_weekend", True)
+
+    def times(weekend: bool) -> tuple[time, time]:
+        return (parse_time(rs.get("weekend_start" if weekend else "weekday_start"), "08:00" if weekend else "07:00"),
+                parse_time(rs.get("weekend_end" if weekend else "weekday_end"), "23:00" if weekend else "22:30"))
+
     for d in range(days):
         date = start_date + timedelta(days=d)
-        weekend = date.weekday() >= 5
-        s = parse_time(rs.get("weekend_start" if weekend else "weekday_start"), "08:00" if weekend else "07:00")
-        e = parse_time(rs.get("weekend_end" if weekend else "weekday_end"), "23:00" if weekend else "22:30")
+        wd = date.weekday()
+        morning = wd >= 5
+        evening = wd in (4, 5) if shift else morning
+        s, _ = times(morning)
+        _, e = times(evening)
+        if e <= s:
+            # over midnight: the whole period follows the evening it starts in
+            s, e = times(evening)
         sd = datetime.combine(date, s, tzinfo=now.tzinfo)
         ed = datetime.combine(date, e, tzinfo=now.tzinfo)
         if ed <= sd:

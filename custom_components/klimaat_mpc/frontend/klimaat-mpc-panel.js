@@ -45,6 +45,13 @@ class KlimaatMpcPanel extends HTMLElement {
     this.shadowRoot.addEventListener("focusin", (e) => { if (e.target.matches("input,select")) this._editing = true; });
     this.shadowRoot.addEventListener("focusout", () => { this._editing = false; });
     this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
+    // a tap outside an explanation window closes it
+    this.shadowRoot.addEventListener("pointerdown", (e) => {
+      if (!this._tip || e.composedPath().some((n) => n.classList && (n.classList.contains("info") || n.classList.contains("tippop")))) return;
+      this._tip = null;
+      this.shadowRoot.querySelectorAll(".tippop").forEach((x) => x.remove());
+      this.shadowRoot.querySelectorAll(".info.on").forEach((x) => { x.classList.remove("on"); x.setAttribute("aria-expanded", "false"); });
+    });
     this.shadowRoot.addEventListener("change", (e) => this._onChange(e));
     // clickable cards/rows (div role=button) also work with the keyboard
     this.shadowRoot.addEventListener("keydown", (e) => {
@@ -115,6 +122,7 @@ class KlimaatMpcPanel extends HTMLElement {
   // ------------------------------------------------------------------ events
   _goto(tab) {
     this._tab = tab;
+    this._tip = null;
     try { localStorage.setItem("klimaat_mpc_tab", tab); } catch (err) { /* ignore */ }
     if (tab === "analysis") this._loadDetail();
     const c = this.shadowRoot.querySelector(".content");
@@ -193,6 +201,9 @@ class KlimaatMpcPanel extends HTMLElement {
       this._render();
     } else if (a === "reset") {
       if (confirm("Het geleerde model van deze kamer wissen? Het leren begint dan opnieuw.")) this._ws({ type: `${DOMAIN}/reset_model`, area_id: room });
+    } else if (a === "tip") {
+      this._tip = this._tip === el.dataset.tip ? null : el.dataset.tip;
+      this._render();
     } else if (a === "details") {
       const id = el.dataset.id;
       if (this._open.has(id)) this._open.delete(id); else this._open.add(id);
@@ -731,43 +742,48 @@ class KlimaatMpcPanel extends HTMLElement {
     const selx = (key, val, labels, room) => `<select data-scope="room" data-key="${key}" data-room="${room}">${Object.entries(labels).map(([k, l]) => `<option value="${k}" ${val === k ? "selected" : ""}>${l}</option>`).join("")}</select>`;
     const tim = (key, val, room) => `<input type="time" data-scope="room" data-key="${key}" data-room="${room}" value="${esc(val)}">`;
     const span = (a, b) => `<span class="range">${a}<i>–</i>${b}</span>`;
-    const row = (label, input, help = "", sub = false) => `<div class="srow${sub ? " sub" : ""}"><span>${label}${help ? `<small>${help}</small>` : ""}</span><span class="sctl">${input}</span></div>`;
+    // row: label + ⓘ (tap = small explanation window), optional live note below the label
+    let n = 0;
+    const row = (label, input, tip = "", o = {}) => {
+      const id = `tip${n++}`;
+      const open = tip && this._tip === id;
+      return `<div class="srow${o.sub ? " sub" : ""}"><span class="slab"><span class="sl">${label}${tip ? `<button class="info${open ? " on" : ""}" data-act="tip" data-tip="${id}" aria-label="Uitleg" aria-expanded="${open}">i</button>` : ""}</span>${o.note ? `<small>${o.note}</small>` : ""}${open ? `<span class="tippop" role="note">${tip}</span>` : ""}</span><span class="sctl">${input}</span></div>`;
+    };
     const sect = (icon, title, intro, rows) => `<div class="card"><h3>${icon} ${title}</h3>${intro ? `<p class="explain">${intro}</p>` : ""}${rows}</div>`;
     const grp = (title) => `<h4>${title}</h4>`;
     const kw = (v) => `${Math.round(v * 1000)} W`;
-    const baseHelp = (() => {
-      const b = d.base_load;
-      if (!b || b.source === "instelling") return "Wordt geleerd zodra er een netsensor is" + (b && b.standby_hours ? ` (bezig: ${b.standby_hours} van 24 uur)` : "") + ". Tot die tijd geldt deze waarde.";
-      return `Geldt alleen voor uren zonder metingen. Nu gebruikt: ${kw(b.now_kw)} (${b.source === "geleerd" ? "geleerd gemiddelde" : "geleerd rustverbruik"}). Geleerd: ${b.learned_hours}/24 uur${b.standby_min_kw != null ? `, laagste ${kw(b.standby_min_kw)}` : ""}.`;
-    })();
+    const b = d.base_load;
+    const baseNote = !b || b.source === "instelling"
+      ? (b && b.standby_hours ? `Leren bezig: ${b.standby_hours} van 24 uur` : "")
+      : `Nu gebruikt: ${kw(b.now_kw)} (${b.source === "geleerd" ? "geleerd gemiddelde" : "geleerd rustverbruik"}) · geleerd ${b.learned_hours}/24 uur${b.standby_min_kw != null ? ` · laagste ${kw(b.standby_min_kw)}` : ""}`;
 
-    let html = `<p class="explain pad">Wijzigingen worden direct opgeslagen. Bovenaan staan de instellingen voor het hele huis, daaronder per kamer.</p><div class="sgrid">`;
+    let html = `<p class="explain pad">Wijzigingen worden direct opgeslagen. Tik op <span class="info demo">i</span> voor uitleg bij een instelling.</p><div class="sgrid">`;
     html += sect("⚡", "Regelen", "", `
-      ${row("Actief regelen", chk("global", "active_control", s.active_control), "Uit = alleen observeren: MPC stuurt niets aan en schrijft in het logboek wat het zou doen")}
-      ${row("Handmatige wijziging geldt", num("global", "override_minutes", s.override_minutes, { step: 15, min: 15, unit: "min" }), "Zo lang krijgt een temperatuur uit HomeKit of de airco-afstandsbediening voorrang, daarna weer het schema")}`);
-    html += sect("✈", "Vakantie", "Alle kamers houden alleen een minimum (en eventueel maximum) aan. Met een thuiskomstmoment is het huis dan weer op temperatuur en gaat vakantie vanzelf uit.", `
-      ${row("Vakantie", chk("global", "vacation", s.vacation))}
-      ${row("Thuiskomst", `<input type="datetime-local" data-scope="global" data-key="vacation_until" value="${esc(s.vacation_until || "")}">`, "Leeg = tot je vakantie zelf uitzet")}
-      ${row("Minimumtemperatuur", num("global", "vacation_temp", s.vacation_temp, { unit: C }), "Verwarmt pas onder deze temperatuur")}
-      ${row("Koelen tijdens vakantie", chk("global", "vacation_cool", s.vacation_cool), "Uit = er wordt tijdens vakantie niet gekoeld")}
-      ${s.vacation_cool ? row("Maximumtemperatuur", num("global", "vacation_cool_max", s.vacation_cool_max, { unit: C }), "Koelt pas boven deze temperatuur", true) : ""}`);
-    html += sect("☀️", "Zonnestroom als buffer", "Bij zonne-overschot mag MPC een kamer iets extra verwarmen of koelen, ook als jullie weg zijn, zodat je later minder stroom koopt. Alleen als dat goedkoper is dan terugleveren.", `
-      ${row("Zonnebuffer", chk("global", "solar_boost", s.solar_boost))}
-      ${row("Maximaal boven/onder het doel", num("global", "max_boost", s.max_boost, { step: 0.5, min: 0.5, max: 2, unit: C }), "Bij afwezigheid: 1 °C = tot de dagtemperatuur, meer = iets erboven (koelen: eronder)")}
-      ${row("Thuiskomst voorspellen", chk("global", "expect_return", s.expect_return), `Leert per weekdag wanneer jullie meestal thuiskomen${d.arrivals_learned ? ` (${d.arrivals_learned} thuiskomsten geleerd)` : " (nog niets geleerd)"}. Alleen de zonnebuffer gebruikt dit; er wordt niet met netstroom voor verwarmd.`)}`);
-    html += sect("€", "Prijzen en verbruik", "Hiermee vergelijkt MPC airco met CV en kiest het de goedkoopste uren.", `
+      ${row("Actief regelen", chk("global", "active_control", s.active_control), "Aan: MPC stuurt de airco's en CV echt aan.<br>Uit: alleen observeren. Er wordt niets aangestuurd; in het logboek staat wat MPC zou doen (“Zou instellen: …”).")}
+      ${row("Handmatige wijziging geldt", num("global", "override_minutes", s.override_minutes, { step: 15, min: 15, unit: "min" }), "Stel je een temperatuur in via HomeKit, of bedien je de airco zelf met de afstandsbediening, dan krijgt dat zo lang voorrang. Daarna gaat MPC weer verder met het schema.")}`);
+    html += sect("✈", "Vakantie", "", `
+      ${row("Vakantie", chk("global", "vacation", s.vacation), "Alle kamers houden alleen een minimum (en eventueel maximum) aan in plaats van het schema.")}
+      ${row("Thuiskomst", `<input type="datetime-local" data-scope="global" data-key="vacation_until" value="${esc(s.vacation_until || "")}">`, "Wanneer jullie terug zijn. MPC zorgt dat het huis dan weer op temperatuur is (warmt of koelt alleen voor als het weer dat nodig maakt) en zet vakantie daarna vanzelf uit.<br>Leeg = vakantie blijft aan tot je hem zelf uitzet.")}
+      ${row("Minimumtemperatuur", num("global", "vacation_temp", s.vacation_temp, { unit: C }), "Tijdens vakantie wordt pas verwarmd als een kamer onder deze temperatuur zakt.")}
+      ${row("Koelen tijdens vakantie", chk("global", "vacation_cool", s.vacation_cool), "Uit: tijdens vakantie wordt er helemaal niet gekoeld, ook niet als het warm wordt.<br>Aan: koelen boven de maximumtemperatuur.")}
+      ${s.vacation_cool ? row("Maximumtemperatuur", num("global", "vacation_cool_max", s.vacation_cool_max, { unit: C }), "Tijdens vakantie wordt pas gekoeld als een kamer warmer wordt dan dit.", { sub: true }) : ""}`);
+    html += sect("☀️", "Zonnestroom als buffer", "", `
+      ${row("Zonnebuffer", chk("global", "solar_boost", s.solar_boost), "Bij zonne-overschot mag MPC een kamer iets extra verwarmen of koelen, zodat je later minder stroom hoeft te kopen. Ook als jullie overdag weg zijn: dan wordt het huis met eigen zonnestroom alvast richting de dagtemperatuur gebracht. Alleen als dat goedkoper is dan terugleveren.")}
+      ${row("Maximaal boven/onder het doel", num("global", "max_boost", s.max_boost, { step: 0.5, min: 0.5, max: 2, unit: C }), "Zo veel warmer (of bij koelen kouder) dan het doel mag de zonnebuffer een kamer maken.<br>Bij afwezigheid: 1 °C = tot de dagtemperatuur, meer = iets erboven.")}
+      ${row("Thuiskomst voorspellen", chk("global", "expect_return", s.expect_return), "Leert uit de aanwezigheidssensor hoe laat jullie per weekdag meestal thuiskomen. De zonnebuffer gebruikt dit om het huis vóór thuiskomst op te warmen met eigen zonnestroom. Er wordt nooit met gekochte stroom voorverwarmd voor een verwachte thuiskomst.", { note: d.arrivals_learned ? `${d.arrivals_learned} thuiskomsten geleerd` : "Nog geen thuiskomsten geleerd" })}`);
+    html += sect("€", "Prijzen en verbruik", "", `
       ${grp("Stroom")}
-      ${row("Stroomprijs", num("global", "fixed_price", s.fixed_price, { step: 0.01, unit: "€/kWh" }), "Alleen gebruikt als er geen prijssensor is")}
-      ${row("Teruglevering, nu", num("global", "feed_in_price", s.feed_in_price, { step: 0.001, unit: "€/kWh" }), "Wat een teruggeleverde kWh oplevert. Met saldering = de stroomprijs")}
-      ${row("Teruglevering, wijzigt op", `<input type="date" data-scope="global" data-key="feed_in_next_date" value="${esc(s.feed_in_next_date || "")}">`, "Bijv. einde saldering 1-1-2027")}
-      ${row("Teruglevering, vanaf die datum", num("global", "feed_in_price_next", s.feed_in_price_next, { step: 0.001, unit: "€/kWh" }), "Vergoeding min terugleverkosten")}
-      ${row("Basisverbruik huis", num("global", "base_load_kw", s.base_load_kw, { step: 0.05, unit: "kW" }), baseHelp)}
+      ${row("Stroomprijs", num("global", "fixed_price", s.fixed_price, { step: 0.01, unit: "€/kWh" }), "Vaste prijs per kWh, inclusief belastingen. Wordt alleen gebruikt als er geen prijssensor (dynamisch contract) is gekoppeld.")}
+      ${row("Teruglevering, nu", num("global", "feed_in_price", s.feed_in_price, { step: 0.001, unit: "€/kWh" }), "Wat een teruggeleverde kWh nu netto oplevert. Met saldering is dat gewoon de stroomprijs. Hiermee bepaalt MPC of zonnestroom zelf gebruiken loont.")}
+      ${row("Teruglevering, wijzigt op", `<input type="date" data-scope="global" data-key="feed_in_next_date" value="${esc(s.feed_in_next_date || "")}">`, "Datum waarop de waarde van teruglevering verandert, bijvoorbeeld het einde van de salderingsregeling op 1-1-2027. Vanaf dan geldt de waarde hieronder vanzelf.")}
+      ${row("Teruglevering, vanaf die datum", num("global", "feed_in_price_next", s.feed_in_price_next, { step: 0.001, unit: "€/kWh" }), "Terugleververgoeding min eventuele terugleverkosten van je energieleverancier.")}
+      ${row("Basisverbruik huis", num("global", "base_load_kw", s.base_load_kw, { step: 0.05, unit: "kW" }), "Wat het huis zonder airco gemiddeld verbruikt. Nodig om te bepalen hoeveel zonnestroom er over is. MPC leert dit per uur van de dag uit de netsensor; deze waarde geldt alleen voor uren waarvoor nog niets geleerd is.", { note: baseNote })}
       ${grp("Gas")}
-      ${row("Gasprijs", num("global", "gas_price", s.gas_price, { step: 0.01, unit: "€/m³" }))}
-      ${row("Rendement CV", num("global", "cv_efficiency", s.cv_efficiency, { step: 1, min: 50, max: 110, unit: "%", scale: 100 }))}`);
-    html += sect("⚖", "Comfort of kosten", "Hoe zwaar een temperatuurafwijking telt tegenover geld en airco-wijzigingen.", `
-      ${row("Weging comfort", num("global", "comfort_weight", s.comfort_weight, { step: 0.5, unit: "€/°C²·u" }), "Hoger = strakker op temperatuur, maar duurder")}
-      ${row("Kosten per airco-wijziging", num("global", "switch_penalty", s.switch_penalty, { step: 0.05, unit: "€" }), "Hoger = minder vaak bijstellen (minder gepiep)")}`);
+      ${row("Gasprijs", num("global", "gas_price", s.gas_price, { step: 0.01, unit: "€/m³" }), "Prijs per m³ inclusief belastingen. Gebruikt om de CV met de airco te vergelijken.")}
+      ${row("Rendement CV", num("global", "cv_efficiency", s.cv_efficiency, { step: 1, min: 50, max: 110, unit: "%" , scale: 100 }), "Welk deel van de energie in het gas als warmte in huis komt. Een moderne HR-ketel haalt ongeveer 90–95%.")}`);
+    html += sect("⚖", "Comfort of kosten", "", `
+      ${row("Weging comfort", num("global", "comfort_weight", s.comfort_weight, { step: 0.5, unit: "€/°C²·u" }), "Hoe zwaar een afwijking van de gewenste temperatuur telt, in euro's. Hoger = MPC houdt de temperatuur strakker vast, ook als dat meer kost. Lager = zuiniger, maar soms iets kouder.")}
+      ${row("Kosten per airco-wijziging", num("global", "switch_penalty", s.switch_penalty, { step: 0.05, unit: "€" }), "Een denkbeeldig bedrag per keer dat de airco wordt bijgesteld. Hoger = minder vaak bijstellen (minder gepiep), maar iets minder nauwkeurig.")}`);
     html += `</div><h2 class="floor">Kamers</h2><p class="explain pad">Tik op een kamer om de instellingen te openen. Welke airco, CV en sensoren bij een kamer horen stel je in via Instellingen → Apparaten & diensten → Klimaat MPC → Configureren.</p>`;
 
     const floorOf = {};
@@ -786,49 +802,49 @@ class KlimaatMpcPanel extends HTMLElement {
         ${summary ? `<span class="ssum">${summary}</span>` : ""}</summary>
         <div class="acc-body">
         ${grp("Kamer")}
-        ${r.controllable ? row("Regelen", chk("room", "control", rs.control, r.area_id), "Uit = MPC stuurt deze kamer niet aan") : ""}
-        ${row("Verbergen in overzicht", chk("room", "hidden", r.hidden, r.area_id), rs.hidden_set ? "" : "Nu automatisch: verborgen zolang er geen airco of CV gekoppeld is")}`;
+        ${r.controllable ? row("Regelen", chk("room", "control", rs.control, r.area_id), "Uit: MPC stuurt deze kamer niet aan. Metingen en leren gaan wel door.") : ""}
+        ${row("Verbergen in overzicht", chk("room", "hidden", r.hidden, r.area_id), "Verbergt de kamer op het tabblad Overzicht. Handig voor kamers zonder airco of CV.", { note: rs.hidden_set ? "" : "Nu automatisch: verborgen zolang er geen airco of CV gekoppeld is" })}`;
       if (r.controllable) {
         html += `${grp("Temperaturen")}
         ${coolOnly
-          ? row("Koelen tot (comfortperiode)", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id), "Bijv. slaaptemperatuur")
-          : row("Dag", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id), "Doel tijdens de dagperiode van het schema")
-            + (r.airco ? row("Dag, koelen boven", num("room", "day_cool", rs.day_cool, { unit: C }, r.area_id), "Kamer op Auto: de airco verwarmt tot de dagtemperatuur en koelt pas boven deze grens") : "")
-            + row("Nacht en afwezig", num("room", "night_temp", rs.night_temp, { unit: C }, r.area_id), "Verwarmt pas onder deze temperatuur")}
-        ${r.airco ? row(coolOnly ? "Buiten comfortperiode, koelen boven" : "Nacht en afwezig, koelen boven", num("room", "cool_max", rs.cool_max, { unit: C }, r.area_id), coolOnly ? "Overdag, afwezig of op vakantie mag het warm worden tot hier" : "Koelt 's nachts of bij afwezigheid pas boven deze temperatuur") : ""}
-        ${row("Toegestane afwijking", num("room", "comfort_tol", rs.comfort_tol, { step: 0.1, unit: C }, r.area_id), coolOnly ? "Zo veel boven de koelgrens is nog acceptabel" : "Zo veel onder het doel is nog acceptabel")}
+          ? row("Koelen tot (comfortperiode)", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id), "Deze kamer staat op alleen koelen. Tijdens de comfortperiode van het schema (bijv. slaaptijd) koelt MPC tot deze temperatuur.")
+          : row("Dag", num("room", "day_temp", rs.day_temp, { unit: C }, r.area_id), "Gewenste temperatuur tijdens de dagperiode van het schema (hieronder bij Schema).")
+            + (r.airco ? row("Dag, koelen boven", num("room", "day_cool", rs.day_cool, { unit: C }, r.area_id), "Voor een kamer op Auto: de airco verwarmt tot de dagtemperatuur en gaat pas koelen als het warmer wordt dan dit. Daartussen doet de airco niets.") : "")
+            + row("Nacht en afwezig", num("room", "night_temp", rs.night_temp, { unit: C }, r.area_id), "Buiten de dagperiode, en als niemand thuis is, wordt pas verwarmd onder deze temperatuur.")}
+        ${r.airco ? row(coolOnly ? "Buiten comfortperiode, koelen boven" : "Nacht en afwezig, koelen boven", num("room", "cool_max", rs.cool_max, { unit: C }, r.area_id), coolOnly ? "Overdag, bij afwezigheid of op vakantie mag het warm worden tot deze temperatuur; daarboven wordt gekoeld." : "'s Nachts en bij afwezigheid wordt pas gekoeld als het warmer wordt dan dit.") : ""}
+        ${row("Toegestane afwijking", num("room", "comfort_tol", rs.comfort_tol, { step: 0.1, unit: C }, r.area_id), coolOnly ? "Zo veel warmer dan de koelgrens vind je nog acceptabel. Binnen deze marge kiest MPC het goedkoopste moment." : "Zo veel kouder dan het doel vind je nog acceptabel. Binnen deze marge kiest MPC het goedkoopste moment.")}
         ${grp("Schema")}
-        ${row(coolOnly ? "Werkdagen, comfort" : "Werkdagen, dagperiode", span(tim("weekday_start", rs.weekday_start, r.area_id), tim("weekday_end", rs.weekday_end, r.area_id)), coolOnly ? "Bijv. slaaptijd; mag over middernacht" : "")}
-        ${row(coolOnly ? "Weekend, comfort" : "Weekend, dagperiode", span(tim("weekend_start", rs.weekend_start, r.area_id), tim("weekend_end", rs.weekend_end, r.area_id)))}
-        ${row("Voorverwarmen, maximaal", num("room", "preheat_max", rs.preheat_max, { step: 15, unit: "min" }, r.area_id), "Zo lang vóór de dagperiode mag MPC beginnen")}`;
+        ${row(coolOnly ? "Werkdagen, comfort" : "Werkdagen, dagperiode", span(tim("weekday_start", rs.weekday_start, r.area_id), tim("weekday_end", rs.weekday_end, r.area_id)), coolOnly ? "Van – tot wanneer op maandag t/m vrijdag gekoeld wordt tot de comforttemperatuur. Mag over middernacht lopen (bijv. 22:00 – 07:00)." : "Van – tot wanneer op maandag t/m vrijdag de dagtemperatuur geldt. Daarbuiten geldt nacht/afwezig.")}
+        ${row(coolOnly ? "Weekend, comfort" : "Weekend, dagperiode", span(tim("weekend_start", rs.weekend_start, r.area_id), tim("weekend_end", rs.weekend_end, r.area_id)), "Hetzelfde voor zaterdag en zondag.")}
+        ${row("Voorverwarmen, maximaal", num("room", "preheat_max", rs.preheat_max, { step: 15, unit: "min" }, r.area_id), "Zo lang vóór het begin van de dagperiode mag MPC al beginnen, zodat het dan warm is. MPC kiest zelf het goedkoopste moment binnen deze tijd.")}`;
         if (r.airco) {
           html += `${grp("Airco · overdag")}
-        ${row("Constant draaien", chk("room", "steady_mode", !!rs.steady_mode, r.area_id), "Rond de dagtemperatuur: airco op een vaste stand en ventilator, zodat hij rustig doordraait in plaats van aan/uit te gaan. MPC onthoudt per weer wat goed werkte en stuurt hooguit 1× per uur bij. Uit = normaal regelen (ventilator automatisch)")}
-        ${rs.steady_mode ? row("Airco-stand", num("room", "steady_sp", rs.steady_sp ?? 23, { unit: C }, r.area_id), "Hoger dan de kamer, zodat de airco blijft draaien", true)
-            + row("Ventilator", selx("steady_fan", rs.steady_fan || "low", { silent: "Stil", low: "Laag", medium: "Middel" }, r.area_id), "Bepaalt hoeveel warmte erin gaat", true) : ""}
+        ${row("Constant draaien", chk("room", "steady_mode", !!rs.steady_mode, r.area_id), "Zodra de kamer rond de dagtemperatuur is, zet MPC de airco op een vaste stand met een vaste ventilator. Dan draait hij rustig door in plaats van steeds aan/uit te gaan (zuiniger en stiller). MPC onthoudt per weer welke stand goed werkte en stuurt hooguit 1× per uur bij.<br>Uit: normaal regelen met ventilator automatisch.")}
+        ${rs.steady_mode ? row("Airco-stand", num("room", "steady_sp", rs.steady_sp ?? 23, { unit: C }, r.area_id), "De temperatuur die op de airco zelf wordt gezet. Hoger dan de kamer, zodat de airco blijft draaien; de ventilator bepaalt hoeveel warmte erin gaat.", { sub: true })
+            + row("Ventilator", selx("steady_fan", rs.steady_fan || "low", { silent: "Stil", low: "Laag", medium: "Middel" }, r.area_id), "Startstand van de ventilator bij constant draaien. Wordt het te warm of te koud, dan past MPC eerst de ventilator en daarna de airco-stand aan.", { sub: true }) : ""}
         ${grp("Airco · nacht en afwezig")}
-        ${row("Gedrag", selx("setback_mode", rs.setback_mode, SETBACK_LABEL, r.area_id))}
-        ${row("Ventilator", selx("night_fan", rs.night_fan || "low", { auto: "Automatisch", low: "Laag", silent: "Stil" }, r.area_id), "Voorverwarmen gaat altijd op automatisch. Lukt het 's nachts niet, dan eerst de airco-stand omhoog en daarna de ventilator op automatisch")}
+        ${row("Gedrag", selx("setback_mode", rs.setback_mode, SETBACK_LABEL, r.area_id), "Airco blijft aan: de airco blijft op een lage stand (rond de nachttemperatuur) verwarmen, of in de zomer koelen. De kamer koelt dan niet ver af en 's ochtends opwarmen gaat sneller. Beide 'blijft aan'-keuzes werken zo.<br>MPC mag airco uitzetten: MPC zet de airco helemaal uit als dat volgens het plan goedkoper is.")}
+        ${row("Ventilator", selx("night_fan", rs.night_fan || "low", { auto: "Automatisch", low: "Laag", silent: "Stil" }, r.area_id), "Ventilatorstand 's nachts en bij afwezigheid, voor rust en minder geluid. Voorverwarmen gaat altijd op automatisch. Zakt de kamer 's nachts toch onder de nachttemperatuur, dan gaat eerst de airco-stand omhoog en daarna de ventilator op automatisch.")}
         ${grp("Airco · koelen op hete dagen")}
-        ${row("Koelgrens volgt buitentemperatuur", chk("room", "cool_adaptive", rs.cool_adaptive !== false, r.area_id), "De koelgrens gaat 0,5 °C omhoog per graad dat het buiten warmer is dan de drempel")}
-        ${rs.cool_adaptive !== false ? row("Drempel buiten", num("room", "cool_adapt_start", rs.cool_adapt_start ?? 26, { unit: C }, r.area_id), "", true)
-            + row("Koelgrens hooguit", num("room", "cool_adapt_max", rs.cool_adapt_max ?? 26, { unit: C }, r.area_id), "", true) : ""}
+        ${row("Koelgrens volgt buitentemperatuur", chk("room", "cool_adaptive", rs.cool_adaptive !== false, r.area_id), "Op hete dagen gaat de koelgrens omhoog: +0,5 °C per graad dat het buiten warmer is dan de buitentemperatuur hieronder, tot het maximum. Terugkoelen naar 23 °C bij 34 °C buiten is niet prettig en kost veel stroom.<br>Voorbeeld (26 / 26): 28 °C buiten → 24 °C, 30 °C → 25 °C, 34 °C → 26 °C.")}
+        ${rs.cool_adaptive !== false ? row("Vanaf buitentemperatuur", num("room", "cool_adapt_start", rs.cool_adapt_start ?? 26, { unit: C }, r.area_id), "Is het buiten warmer dan dit, dan gaat de koelgrens binnen omhoog. Daaronder koelt de airco gewoon tot de normale grens.", { sub: true })
+            + row("Koelgrens hooguit", num("room", "cool_adapt_max", rs.cool_adapt_max ?? 26, { unit: C }, r.area_id), "Hoger dan dit gaat de koelgrens nooit, hoe warm het buiten ook is.", { sub: true }) : ""}
         ${grp("Airco · bijsturen")}
-        ${row("Wijzigingen per dag, maximaal", num("room", "max_changes", rs.max_changes, { step: 1, min: 2 }, r.area_id), "Inclusief de wissels van het schema")}
-        ${row("Extra bijstellen bij afwijking", num("room", "emergency_hyst", rs.emergency_hyst, { step: 0.1, unit: C }, r.area_id), "Wijkt de kamer zo veel af van de verwachting, dan stelt MPC tussentijds bij")}
-        ${row("… hooguit eens per", num("room", "emergency_interval", rs.emergency_interval, { step: 15, unit: "min" }, r.area_id), "", true)}
+        ${row("Wijzigingen per dag, maximaal", num("room", "max_changes", rs.max_changes, { step: 1, min: 2 }, r.area_id), "Zo vaak per dag mag MPC de airco hooguit bijstellen, inclusief de wissels van het schema. Elke wijziging geeft een piepje.")}
+        ${row("Extra bijstellen bij afwijking", num("room", "emergency_hyst", rs.emergency_hyst, { step: 0.1, unit: C }, r.area_id), "Wijkt de kamer zo veel af van wat MPC verwachtte (bijv. door een open raam of veel zon), dan stelt MPC tussendoor één keer extra bij.")}
+        ${row("… hooguit eens per", num("room", "emergency_interval", rs.emergency_interval, { step: 15, unit: "min" }, r.area_id), "Minimale tijd tussen twee van deze extra bijstellingen.", { sub: true })}
         ${grp("Airco · meten en leren")}
-        ${row("Airco meldt eerlijk of hij verwarmt", chk("room", "action_reliable", rs.action_reliable !== false, r.area_id), "Uit als de airco altijd 'verwarmt' meldt (bijv. AC Freedom/AUX). MPC leert dan alleen uit de kamertemperatuur")}
-        ${row("Geleerde COP gebruiken", chk("room", "use_cop", !!rs.use_cop, r.area_id), "Plannen met het rendement dat MPC uit het gemeten stroomverbruik leert (per ventilatorstand en buitentemperatuur) in plaats van met de standaardformule. Het geleerde rendement staat bij Analyse → bevindingen")}`;
+        ${row("Airco meldt eerlijk of hij verwarmt", chk("room", "action_reliable", rs.action_reliable !== false, r.area_id), "Sommige airco's (bijv. AC Freedom/AUX) melden altijd 'verwarmt', ook als de compressor stilstaat. Zet dit dan uit: MPC leert dan alleen uit de kamertemperatuur en het stroomverbruik.")}
+        ${row("Geleerde COP gebruiken", chk("room", "use_cop", !!rs.use_cop, r.area_id), "COP = hoeveel warmte de airco maakt per kWh stroom. Aan: het plan rekent met de COP die MPC zelf leert uit het gemeten stroomverbruik (per ventilatorstand en buitentemperatuur). Uit: een standaardformule (ca. 3,3 bij 7 °C buiten). Het geleerde rendement staat altijd bij Analyse → bevindingen.")}`;
         }
         if (r.cv) {
           const strat = rs.cv_strategy || "assist";
           html += `${grp("CV")}
-        ${r.airco ? row("Wanneer de CV gebruiken", selx("cv_strategy", strat, CV_LABEL, r.area_id), "De airco is de hoofdverwarming") : ""}
-        ${r.airco && strat === "assist_primary" ? row("CV als hoofdverwarming onder", num("room", "cv_primary_below", rs.cv_primary_below, { unit: C }, r.area_id), "Buitentemperatuur", true) : ""}
-        ${r.airco && strat !== "off" ? row("Bijspringen als de airco langer nodig heeft dan", num("room", "cv_max_eta", rs.cv_max_eta ?? 120, { step: 15, min: 30, unit: "min" }, r.area_id), "Tijd tot de kamer op temperatuur is met alleen de airco, ontdooien meegerekend. Eén ontdooicyclus is nooit een reden", true)
-            + row("… en dat al minstens", num("room", "cv_assist_delay", rs.cv_assist_delay, { step: 5, unit: "min" }, r.area_id), "De CV stopt 0,3 °C onder het doel; de airco doet de rest", true) : ""}
-        ${row("CV-thermostaat in rust", num("room", "cv_off_temp", rs.cv_off_temp, { unit: C }, r.area_id), "Stand van de CV-thermostaat als de CV niet nodig is")}`;
+        ${r.airco ? row("Wanneer de CV gebruiken", selx("cv_strategy", strat, CV_LABEL, r.area_id), "De airco is de hoofdverwarming.<br>Uit: de CV wordt nooit gebruikt.<br>Bijspringen: de CV helpt alleen als de airco het niet op tijd redt.<br>Bijspringen + primair: bovendien is de CV de hoofdverwarming bij strenge vorst.") : ""}
+        ${r.airco && strat === "assist_primary" ? row("CV als hoofdverwarming onder", num("room", "cv_primary_below", rs.cv_primary_below, { unit: C }, r.area_id), "Is het buiten kouder dan dit, dan wordt de CV de hoofdverwarming.", { sub: true }) : ""}
+        ${r.airco && strat !== "off" ? row("Bijspringen als de airco langer nodig heeft dan", num("room", "cv_max_eta", rs.cv_max_eta ?? 120, { step: 15, min: 30, unit: "min" }, r.area_id), "MPC schat hoe lang de kamer met alleen de airco nodig heeft om op temperatuur te komen (ontdooien meegerekend). Duurt dat langer dan dit, dan springt de CV bij. Eén ontdooicyclus is nooit een reden.", { sub: true })
+            + row("… en dat al minstens", num("room", "cv_assist_delay", rs.cv_assist_delay, { step: 5, unit: "min" }, r.area_id), "Zo lang moet die situatie al aanhouden voordat de CV aangaat. De CV stopt 0,3 °C onder het doel; de airco doet de rest.", { sub: true }) : ""}
+        ${row("CV-thermostaat in rust", num("room", "cv_off_temp", rs.cv_off_temp, { unit: C }, r.area_id), "Op deze temperatuur wordt de CV-thermostaat gezet als de CV niet nodig is. Laag houden, zodat de ketel niet ongemerkt aanslaat.")}`;
         }
         html += `<div class="rt foot"><span></span><button class="link danger" data-act="reset" data-room="${r.area_id}">Geleerd model wissen</button></div>`;
       } else {
@@ -1354,7 +1370,15 @@ h4 { font-size:11.5px; text-transform:uppercase; letter-spacing:.08em; color: va
 .link.danger { color: var(--error-color, #dc2626); }
 .ghost { background: var(--soft); border:1px solid var(--line); color: inherit; font-size:13px; font-weight:500; padding:9px 18px; border-radius:999px; cursor:pointer; margin-bottom:6px; transition: background .15s; }
 .ghost:hover { background: var(--soft2); }
-.info { display:inline-grid; place-items:center; width:16px; height:16px; border-radius:50%; background: var(--soft2); font-size:10px; font-style:italic; font-weight:700; margin-left:4px; cursor:help; }
+.info { display:inline-grid; place-items:center; width:18px; height:18px; padding:0; border:0; border-radius:50%; background: var(--soft2); color: var(--secondary-text-color); font:italic 700 11px/1 Georgia, serif; margin-left:6px; cursor:pointer; vertical-align:1px; flex:none; transition: background .15s, color .15s; position:relative; }
+.info::after { content:""; position:absolute; inset:-10px; }
+.info:hover, .info.on { background: var(--acc); color:#fff; }
+.info.demo { cursor:default; margin:0 2px; }
+.slab { min-width:0; }
+.sl { display:inline; }
+.tippop { display:block; margin:8px 0 2px; padding:10px 12px; border-radius:12px; background:#2a2e35; color:#f4f5f7; border:1px solid rgba(255,255,255,.08); box-shadow: 0 4px 14px rgba(0,0,0,.18); font-size:12.5px; line-height:1.5; position:relative; animation: tipin .15s ease-out; max-width:520px; }
+.tippop::before { content:""; position:absolute; top:-5px; left:14px; width:10px; height:10px; background: inherit; transform: rotate(45deg); }
+@keyframes tipin { from { opacity:0; transform: translateY(-3px); } }
 /* analysis */
 .toolbar-card { display:flex; gap:12px; align-items:center; flex-wrap:wrap; justify-content:space-between; }
 .navbar { display:flex; gap:8px; align-items:center; padding:10px 12px; }

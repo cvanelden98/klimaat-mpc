@@ -225,6 +225,9 @@ class KlimaatClimate(KlimaatEntity, ClimateEntity):
             "airco_vermogen_kwaliteit": (r.now or {}).get("pw_q"),
             "constant_geleerd": len(r.steady_mem),
             "constant_status": r.steady_wait,
+            # learned heating COP per fan class and outdoor band ("0" = 0..4 °C): [COP, measurements]
+            "cop_geleerd": ({c: {str(b): [round(v, 2), round(w)] for cc, b, v, w in r.model.cop.summary() if cc == c}
+                             for c in ("laag", "auto")} if r.airco else None),
             "leervoortgang": round(100 * r.model.passive.confidence()),
             "leermetingen": r.model.passive.count,
             "offset_metingen": r.model.offset.count("heat") + r.model.offset.count("cool"),
